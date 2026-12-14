@@ -1,0 +1,105 @@
+# Docker Compose template for 2x NVIDIA DGX Spark (TP=2 over ConnectX-7 RoCEv2).
+#
+# For one-click automated setup & CX-7 auto-detection, use `./start.sh` instead.
+# For manual Docker Compose usage on each node:
+#   1. cp serve/env.spark.example serve/spark.env
+#   2. Replace "auto" values (TF_TP_MASTER, NCCL_SOCKET_IFNAME, NCCL_IB_HCA)
+#      and set rank-0 / rank-1 paths on each Spark.
+#   3. Share one mode-0600 32-byte rank-secret on both nodes at ${STATE_DIR}/rank-secret:
+#        (umask 077; head -c 32 /dev/urandom | base64 > "${STATE_DIR}/rank-secret")
+#   4. Start worker (rank 1) first, then head (rank 0):
+#        docker compose -f serve/docker-compose.yml --env-file serve/spark.env --profile rank1 up -d
+#        docker compose -f serve/docker-compose.yml --env-file serve/spark.env --profile rank0 up -d
+
+x-tensorfold-common: &tf-common
+  image: "${IMAGE:-tensorfold-dsv41:dsv41-mul1-tp2-209f3908}"
+  init: true
+  restart: unless-stopped
+  network_mode: host
+  ipc: host
+  cap_add:
+    - IPC_LOCK
+  security_opt:
+    - "seccomp=./seccomp-io-uring.json"
+  ulimits:
+    memlock:
+      soft: -1
+      hard: -1
+    stack:
+      soft: 67108864
+      hard: 67108864
+  devices:
+    - /dev/infiniband:/dev/infiniband
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+  env_file:
+    - ./spark.env
+  volumes:
+    - "${MODEL_DIR}:/model:ro"
+    - "${ENGRAM_DIR}:/engram:ro"
+    - "${ASSETS_DIR}:/assets:ro"
+    - "${RANK_SECRET_FILE:-${STATE_DIR}/rank-secret}:/run/secrets/rank-secret:ro"
+    - "${PREPARED_DIR}:/prepared"
+    - "${STATE_DIR}:/state"
+    - "${STATE_DIR}/sessions:/sessions"
+    - "${CACHE_DIR}:/cache"
+  stop_grace_period: 180s
+
+services:
+  rank0:
+    <<: *tf-common
+    profiles: ["rank0", "head"]
+    container_name: tensorfold-zig-r0
+    environment:
+      TF_TP_WORLD: "2"
+      TF_TP_RANK: "0"
+      TF_TP_DEVICE: "0"
+      TF_TP_ROCE_HCA: "${TF_TP_ROCE_HCA:-${NCCL_IB_HCA}}"
+      TF_TP_KERNEL_IMAGE: "/opt/tensorfold/share/tp_mailbox.fatbin"
+      TF_RANK_SECRET_FILE: "/run/secrets/rank-secret"
+    command:
+      - tensorfold-dsv41
+      - serve
+      - /model
+      - --host
+      - "${HOST:-0.0.0.0}"
+      - --port
+      - "${PORT:-8888}"
+      - --parallel
+      - "${TF_DSV41_SLOTS:-4}"
+      - --context
+      - "${TF_DSV41_CONTEXT:-1048576}"
+      - --name
+      - "${MODEL_NAME:-DeepSeek-V4.1-Flash-1214}"
+      - --max-tokens
+      - "${MAX_TOKENS:-32768}"
+      - --reasoning-effort
+      - "${REASONING_EFFORT:-high}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${PORT:-8888}/v1/models >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 20
+      start_period: 300s
+
+  rank1:
+    <<: *tf-common
+    profiles: ["rank1", "worker"]
+    container_name: tensorfold-zig-r1
+    environment:
+      TF_TP_WORLD: "2"
+      TF_TP_RANK: "1"
+      TF_TP_DEVICE: "0"
+      TF_TP_ROCE_HCA: "${TF_TP_ROCE_HCA:-${NCCL_IB_HCA}}"
+      TF_TP_KERNEL_IMAGE: "/opt/tensorfold/share/tp_mailbox.fatbin"
+      TF_RANK_SECRET_FILE: "/run/secrets/rank-secret"
+    command:
+      - "${FOLLOWER_BIN:-tf-dsv41}"
+      - follow
+      - /model
+      - /assets

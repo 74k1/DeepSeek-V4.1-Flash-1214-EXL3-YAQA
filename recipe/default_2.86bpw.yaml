@@ -1,0 +1,43 @@
+# DeepSeek-V4.1-Flash-1214 Smart-YAQA Hybrid EXL3 Recipe (~2.86 bpw)
+# - Zero 2.0-bit layers: 27 layers @ 3.0 bpw, 13 YAQA-least-sensitive middle layers @ 2.5 bpw (K2=5)
+# - Every dense projection in {4, 5, 6, 8} (exact TensorFold pfdense kernels)
+# - Head = 6 bpw (-hb 6), MTP routed = 4 bpw (-mb 4), MTP dense = 6 bpw (-hq), Vision = BF16 (-vb 16)
+target_bpw: 2.86
+head_bits: 6
+tensors:
+  # Default: 3.0 bpw for routed experts
+  "layers.*.ffn.experts.*": 3
+  "layers.15.ffn.experts.*": 2.5
+  "layers.24.ffn.experts.*": 2.5
+  "layers.25.ffn.experts.*": 2.5
+  "layers.26.ffn.experts.*": 2.5
+  "layers.27.ffn.experts.*": 2.5
+  "layers.28.ffn.experts.*": 2.5
+  "layers.29.ffn.experts.*": 2.5
+  "layers.30.ffn.experts.*": 2.5
+  "layers.31.ffn.experts.*": 2.5
+  "layers.32.ffn.experts.*": 2.5
+  "layers.33.ffn.experts.*": 2.5
+  "layers.34.ffn.experts.*": 2.5
+  "layers.35.ffn.experts.*": 2.5
+
+  # Shared experts: 5 bpw across all 40 layers (tiny memory cost, high fidelity)
+  "layers.*.ffn.shared_experts.*": 5
+
+  # Attention projections: 5 bpw (layer 0 wq_a/wkv promoted to 6 bpw)
+  "layers.*.attn.wq_a": 5
+  "layers.*.attn.wq_b": 5
+  "layers.*.attn.wkv": 5
+  "layers.*.attn.wo_a.slice.*": 5
+  "layers.*.attn.wo_b": 5
+  "layers.0.attn.wq_a": 6
+  "layers.0.attn.wkv": 6
+
+  # CSA2 KV compressor & lightning indexer (indexer.wk patched to EXL3 8 bpw for TensorFold fa8853a0)
+  "layers.*.attn.compressor.wkv": 5
+  "layers.*.attn.compressor.wgate": 5
+  "layers.*.attn.indexer.wq_b": 5
+  "layers.*.attn.indexer.wk": 8
+
+  # Engram projections (layers 1 & 14)
+  "layers.*.engram.wkv": 5

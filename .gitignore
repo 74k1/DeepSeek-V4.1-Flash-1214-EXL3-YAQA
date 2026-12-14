@@ -1,0 +1,23 @@
+# Secrets & local state
+.env
+*.env
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# Large model artifacts / scratch (never commit)
+*.safetensors
+*.bin
+*.pt
+*.pth
+work/
+out/
+logs/
+tmp/
+cal_*.safetensors
+hessians/
+result*
