@@ -1,0 +1,1204 @@
+From e979b880d8e32a550af39f7a1da5f21455fc8704 Mon Sep 17 00:00:00 2001
+From: 74k1 <74k1@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 11:18:42 +0100
+Subject: [PATCH 2/6] 02-concurrent-variants: serve stock and ablit overlays
+ concurrently
+
+Load an optional rank-sharded wo_b EXL3 delta overlay via TF_DSV41_ABLIT_PACK
+and expose it alongside the base model via TF_DSV41_ABLIT_MODEL_ID.
+
+- Partition lane batches by variant (0 = base, 1 = ablit) with no mixed-variant
+  forward passes and at most one switch per step.
+- Synchronize variant switches across TP ranks via op_variant=66 before GPU
+  forward execution, and isolate GPU session cache resumes by variant bit 16.
+- Enforce fail-closed model selection across OpenAI, Anthropic, and Responses
+  routes when dual-variant serving is active, and preserve variant in warm turns.
+---
+ zig/src/core/engine_request.zig               |   2 +
+ zig/src/core/lane_rounds.zig                  |   4 +-
+ zig/src/core/lane_stream.zig                  |   1 +
+ zig/src/core/lanes/engine.zig                 |  44 +++++-
+ zig/src/core/lanes/engine_test.zig            |  53 +++++++
+ zig/src/core/lanes/fake.zig                   |  35 ++++-
+ zig/src/core/lanes/pieces.zig                 |  39 +++--
+ zig/src/core/lanes/stream.zig                 |   3 +
+ zig/src/families/deepseek_v41/cuda_model.zig  |  26 ++++
+ zig/src/families/deepseek_v41/draft/lanes.zig |  43 ++++--
+ zig/src/families/deepseek_v41/forward.zig     |  21 +++
+ .../families/deepseek_v41/forward_follow.zig  |   5 +
+ zig/src/families/deepseek_v41/sched_host.zig  |   2 +-
+ zig/src/families/deepseek_v41/serve_cli.zig   |   1 +
+ .../families/deepseek_v41/serve_engine.zig    |  20 +++
+ .../families/deepseek_v41/sessions_gpu.zig    |  16 +-
+ zig/src/families/deepseek_v41/target.zig      |  13 +-
+ .../families/deepseek_v41/wo_b_variants.zig   | 143 ++++++++++++++++++
+ zig/src/platform/environment_dsv41_rules.zig  |   2 +
+ zig/src/server/anthropic.zig                  |   3 +-
+ zig/src/server/chat.zig                       |   3 +
+ zig/src/server/openai.zig                     |  25 ++-
+ zig/src/server/responses_request.zig          |   5 +
+ zig/src/server/serve.zig                      |  14 ++
+ zig/src/server/server_config.zig              |   2 +
+ zig/src/server/warm.zig                       |   2 +-
+ 26 files changed, 487 insertions(+), 40 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/wo_b_variants.zig
+
+diff --git a/zig/src/core/engine_request.zig b/zig/src/core/engine_request.zig
+index ddd038f5..0198a5c2 100644
+--- a/zig/src/core/engine_request.zig
++++ b/zig/src/core/engine_request.zig
+@@ -22,6 +22,8 @@ pub const Request = struct {
+     embedding: ?lanes.embedding.Batch = null,
+     readout: ?*const lanes.readout.Spec = null, // an answer from the prompt's rows (Info.readouts engines only)
+     max_tokens: u32,
++    /// Checkpoint variant: 0 for stock, 1 for the alternate weights.
++    variant: u1 = 0,
+     sampling: ?Sampling = null,
+     penalties: Penalties = .{},
+     /// Tokens that end the reply as ``stop`` (the token is delivered); empty when the request ignores EOS.
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index 22d26e87..4a2a629e 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -33,7 +33,7 @@ pub const Rounds = struct {
+     pub const Wait = @import("wait_reason.zig").Wait;
+     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
+     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64 };
++    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, variant: u1 = 0 };
+ 
+     pub const VTable = struct {
+         /// An admission pass starts (a lane is free and requests wait).
+@@ -79,7 +79,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
+             const job = h.queued.items[i];
+             var why: []const u8 = "";
+-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
++            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .variant = job.request.variant }, &why);
+             switch (v) {
+                 .admit => {
+                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index 165ae0f5..80367857 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -105,6 +105,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+         .sampling = r.sampling,
+         .penalties = r.penalties,
+         .drafts = r.drafts,
++        .variant = r.variant,
+         .proposer = job.custom orelse job.proposer.proposer(),
+         .recall = recall,
+         .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 1e75bf73..878d18b7 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -48,6 +48,7 @@ pub const Engine = struct {
+     drafted: u64 = 0,
+     accepted: u64 = 0,
+     shared_rounds: u64 = 0,
++    variant_last: u1 = 0, // the variant the last batch ran: the next mixed round starts with it
+     reprobe_clock: u64 = 0, // shared rounds with a stream eligible to re-probe (shared_reprobe.zig)
+     reprobe_round: u64 = 0, // reprobe_clock at the last zero-grant re-probe
+     reprobe_spacing: u64 = 0, // eligible shared rounds between re-probes now (0: reprobe_after / 2)
+@@ -104,6 +105,32 @@ pub const Engine = struct {
+         e.arena.deinit();
+     }
+ 
++    /// Partition entries by variant, keeping each variant's order and running `variant_last` first so a mixed
++    /// round selects weights at most once. Homogeneous batches need no copy.
++    pub fn variantGroups(e: *Engine, comptime Slice: type, entries: Slice) ![2]Slice {
++        const Elem = std.meta.Elem(Slice);
++        const variantOf = struct {
++            fn get(entry: Elem) u1 {
++                return if (Elem == *Stream) entry.variant else entry.stream.variant;
++            }
++        }.get;
++        if (entries.len == 0) return .{ entries, &.{} };
++        const first = e.variant_last;
++        var count: usize = 0;
++        for (entries) |entry| count += @intFromBool(variantOf(entry) == first);
++        if (count == entries.len) return .{ entries, &.{} };
++        e.variant_last = ~first;
++        if (count == 0) return .{ entries, &.{} };
++        const ordered = try e.arena.allocator().alloc(Elem, entries.len);
++        var offsets = [2]usize{ 0, count };
++        for (entries) |entry| {
++            const group = variantOf(entry) ^ first;
++            ordered[offsets[group]] = entry;
++            offsets[group] += 1;
++        }
++        return .{ ordered[0..count], ordered[count..] };
++    }
++
+     /// Streams holding or about to hold a row (paused ones included).
+     pub fn activeCount(e: *const Engine) usize {
+         var n: usize = 0;
+@@ -157,8 +184,21 @@ pub const Engine = struct {
+             s.shared_round = true;
+         };
+         if (live.items.len > 1 and e.cfg.family_streams) {
+-            const k = try e.backend.stageRounds();
+-            if (k > 0) try stage_rounds.shared(e, live.items, k, Engine.askDrafts) else try e.roundStreams(try e.turns(live.items, e.cfg.batch_streams));
++            var mixed = false;
++            for (live.items[1..]) |s| if (s.variant != live.items[0].variant) {
++                mixed = true;
++                break;
++            };
++            const k: u32 = if (mixed) 0 else try e.backend.stageRounds();
++            if (k > 0) {
++                try stage_rounds.shared(e, live.items, k, Engine.askDrafts);
++            } else {
++                if (mixed and e.stage.count > 0) try e.settle();
++                // Finish verify, draft and keep before the next variant can overwrite the target's taps.
++                for (try e.variantGroups([]*Stream, try e.turns(live.items, e.cfg.batch_streams))) |group| {
++                    if (group.len != 0) try e.roundStreams(group);
++                }
++            }
+         } else {
+             if (e.stage.count > 0) try e.settle(); // a lone round runs with no shared round in flight
+             for (live.items) |s| {
+diff --git a/zig/src/core/lanes/engine_test.zig b/zig/src/core/lanes/engine_test.zig
+index 6c731c51..76d29e84 100644
+--- a/zig/src/core/lanes/engine_test.zig
++++ b/zig/src/core/lanes/engine_test.zig
+@@ -587,6 +587,59 @@ test "a round's finished prompts get their first drafts in one call (Python's _w
+     try std.testing.expectEqual(@as(usize, 1), m0);
+ }
+ 
++test "streams of two variants share rounds, never share a batch, switch at most once a round, and match solo runs" {
++    var cfg = try model();
++    defer cfg.deinit(gpa);
++    const prompts = [_][]const u32{ &.{ 4, 8, 15, 16, 23, 42 }, &.{ 4, 8, 15, 16, 23, 42 }, &.{ 3, 1, 4, 1, 5 }, &.{ 2, 7, 1, 8 } };
++    const variants = [_]u1{ 0, 1, 1, 0 };
++    var solo: [prompts.len][]u32 = undefined;
++    defer for (solo) |o| gpa.free(o);
++    for (prompts, variants, &solo) |prompt, variant, *out| {
++        var target: fake.Fake = .{ .gpa = gpa };
++        defer target.deinit();
++        var clock: fake.FixedClock = .{};
++        var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
++        defer engine.deinit();
++        var p = try SuffixLookup.init(gpa, .{ .min_match = 4 });
++        defer p.deinit();
++        var s = try sm.Stream.init(gpa, .{ .id = "s", .prompt = prompt, .max_new = 40, .eos = &.{96}, .drafts = true, .variant = variant, .proposer = p.proposer() });
++        defer s.deinit(gpa);
++        try engine.addStream(&s);
++        while (engine.activeCount() > 0) try engine.step();
++        out.* = try gpa.dupe(u32, s.emitted());
++    }
++    try std.testing.expect(!std.mem.eql(u32, solo[0], solo[1]));
++    try std.testing.expect(solo[0].len >= 8 and solo[1].len >= 8);
++
++    var target: fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var clock: fake.FixedClock = .{};
++    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
++    defer engine.deinit();
++    var streams: [prompts.len]sm.Stream = undefined;
++    var proposers: [prompts.len]SuffixLookup = undefined;
++    for (prompts, variants, &streams, &proposers) |prompt, variant, *s, *p| {
++        p.* = try SuffixLookup.init(gpa, .{ .min_match = 4 });
++        s.* = try sm.Stream.init(gpa, .{ .id = "s", .prompt = prompt, .max_new = 40, .eos = &.{96}, .drafts = true, .variant = variant, .proposer = p.proposer() });
++    }
++    defer for (&streams, &proposers) |*s, *p| {
++        s.deinit(gpa);
++        p.deinit();
++    };
++    for (&streams) |*s| try engine.addStream(s);
++    var overlapped = false;
++    while (engine.activeCount() > 0) {
++        const before = target.variant_changes;
++        try engine.step();
++        try std.testing.expect(target.variant_changes - before <= 1);
++        if (!streams[0].finished and !streams[1].finished and streams[0].emitted().len > 0 and streams[1].emitted().len > 0) overlapped = true;
++    }
++    try std.testing.expect(overlapped);
++    try std.testing.expect(engine.shared_rounds > 0);
++    try std.testing.expectEqual(@as(usize, 0), target.mixed_batches);
++    for (streams, solo) |s, o| try std.testing.expectEqualSlices(u32, o, s.emitted());
++}
++
+ test {
+     _ = @import("engine_sweep_test.zig");
+ }
+diff --git a/zig/src/core/lanes/fake.zig b/zig/src/core/lanes/fake.zig
+index c8c07cee..bc53e908 100644
+--- a/zig/src/core/lanes/fake.zig
++++ b/zig/src/core/lanes/fake.zig
+@@ -98,6 +98,9 @@ pub const Fake = struct {
+     head_accepts: ?usize = null, // head drafts a round right before one wrong (null: one in five wrong)
+     keep_calls: usize = 0, // backend keep calls, including fully accepted lone windows when opted in
+     full_keeps: usize = 0, // of those, windows kept whole (every row accepted): main never makes these
++    mixed_batches: usize = 0, // verify, draft or pieces calls that held streams of both variants
++    variant_seen: u1 = 0, // the variant of the last verify, draft or pieces call, and how often it changed
++    variant_changes: usize = 0,
+ 
+     pub fn deinit(x: *Fake) void {
+         var it = x.lanes.valueIterator();
+@@ -163,6 +166,7 @@ pub const Fake = struct {
+ 
+     fn pieces(ptr: *anyopaque, list: []const be.Backend.Piece) anyerror!void {
+         const x = self(ptr);
++        x.countMixed(be.Backend.Piece, list);
+         if (x.fail_runs > 0) {
+             x.fail_runs -= 1;
+             return error.Unbound;
+@@ -226,7 +230,7 @@ pub const Fake = struct {
+ 
+     fn draw(x: *Fake, l: *Lane, s: *Stream, position: u64, blocking: bool) !u64 {
+         if (position != l.history.items.len) return error.PositionMismatch;
+-        try x.drawn.append(x.gpa, x.targetNext(l.history.items, s.sampling, position));
++        try x.drawn.append(x.gpa, x.targetNext(l.history.items, s.sampling, position, s.variant));
+         const h = x.drawn.items.len - 1;
+         try x.ringTake(h, blocking);
+         return h;
+@@ -259,7 +263,11 @@ pub const Fake = struct {
+         return n;
+     }
+ 
+-    fn targetNext(x: *Fake, history: []const u32, sampling: ?Sampling, position: u64) u32 {
++    fn targetNext(x: *Fake, history: []const u32, sampling: ?Sampling, position: u64, variant: u1) u32 {
++        return (x.baseNext(history, sampling, position) + @as(u32, variant) * 13) % vocab;
++    }
++
++    fn baseNext(x: *Fake, history: []const u32, sampling: ?Sampling, position: u64) u32 {
+         if (x.cycle_after) |start| if (history.len >= x.probe_prompt) {
+             const reply = history[x.probe_prompt..];
+             if (std.mem.indexOfScalar(u32, reply, 91)) |close| {
+@@ -429,7 +437,18 @@ pub const Fake = struct {
+     fn firstRow(ptr: *anyopaque, s: *Stream) anyerror!Row {
+         const x = self(ptr);
+         const h = x.lane(s).history.items;
+-        return rowAt(h, x.targetNext(h, s.sampling, h.len), s.logprobs.?);
++        return rowAt(h, x.targetNext(h, s.sampling, h.len, s.variant), s.logprobs.?);
++    }
++
++    fn countMixed(x: *Fake, comptime T: type, entries: []const T) void {
++        if (entries.len == 0) return;
++        const first_variant = streamOf(T, entries[0]).variant;
++        x.variant_changes += @intFromBool(first_variant != x.variant_seen);
++        x.variant_seen = first_variant;
++        for (entries) |entry| if (streamOf(T, entry).variant != first_variant) {
++            x.mixed_batches += 1;
++            return;
++        };
+     }
+ 
+     fn queue(ptr: *anyopaque, s: *Stream, feed: be.Feed, position: u64) anyerror!u64 {
+@@ -450,6 +469,7 @@ pub const Fake = struct {
+ 
+     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
+         const x = self(ptr);
++        x.countMixed(be.Window, windows);
+         x.rounds += 1;
+         if (x.fail_round == x.rounds) return error.GpuFailed;
+         x.last_rows = 0;
+@@ -476,7 +496,7 @@ pub const Fake = struct {
+                 while (at >= 0) : (at = parents[@intCast(at)]) try path.insert(x.gpa, 0, l.rows.items[@intCast(at)]);
+                 try l.history.appendSlice(x.gpa, path.items);
+                 if (w.positions[r] != l.history.items.len) return error.PositionMismatch;
+-                o.sampled[r] = x.targetNext(l.history.items, w.stream.sampling, w.positions[r]);
++                o.sampled[r] = x.targetNext(l.history.items, w.stream.sampling, w.positions[r], w.stream.variant);
+                 if (w.masks.len > 0) {
+                     const words = w.masks.len / l.rows.items.len;
+                     o.sampled[r] = try allowed(o.sampled[r], w.masks[r * words ..][0..words]);
+@@ -501,6 +521,7 @@ pub const Fake = struct {
+ 
+     fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+         const x = self(ptr);
++        x.countMixed(be.DraftRequest, requests);
+         x.drafts_calls += 1;
+         x.drafts_most = @max(x.drafts_most, requests.len);
+         for (requests) |r| {
+@@ -518,7 +539,7 @@ pub const Fake = struct {
+             try guess.append(x.gpa, pending);
+             for (0..r.depth) |j| {
+                 const at = r.position + j;
+-                var t = x.targetNext(guess.items, r.stream.sampling, at);
++                var t = x.targetNext(guess.items, r.stream.sampling, at, r.stream.variant);
+                 const wrong = if (x.head_accepts) |k| j == k else (at *% 2654435761 + j) % 5 == 0;
+                 if (wrong) t = (t + 1) % vocab; // a wrong guess now and then, or after exactly `head_accepts`
+                 try l.held.append(x.gpa, t);
+@@ -573,3 +594,7 @@ pub const FixedClock = struct {
+         return 6.0 + @as(f64, @floatFromInt(c.calls % 7)) * 0.5;
+     }
+ };
++
++fn streamOf(comptime T: type, entry: T) *Stream {
++    return if (T == *Stream) entry else entry.stream;
++}
+diff --git a/zig/src/core/lanes/pieces.zig b/zig/src/core/lanes/pieces.zig
+index 126c1b9b..246bc98e 100644
+--- a/zig/src/core/lanes/pieces.zig
++++ b/zig/src/core/lanes/pieces.zig
+@@ -29,19 +29,26 @@ pub fn piece(e: *Engine, s: *Stream, start: u64, end: u64, save: bool) !void {
+     return run(e.backend.ptr, s, start, end, save);
+ }
+ 
+-/// A round's pieces of several streams in one backend call (Config.piece_runs, Backend.pieces); else one at a time.
++/// A round's pieces of several streams in one backend call (Config.piece_runs, Backend.pieces), batched by variant.
+ pub fn pieces(e: *Engine, list: []const be.Backend.Piece) !void {
+     try e.settle(); // no prompt work beside a pipelined round in flight
+-    if (e.cfg.piece_runs) if (e.backend.vtable.pieces) |run| return run(e.backend.ptr, list);
++    if (e.cfg.piece_runs) if (e.backend.vtable.pieces) |run| {
++        for (try e.variantGroups([]const be.Backend.Piece, list)) |group| {
++            if (group.len != 0) try run(e.backend.ptr, group);
++        }
++        return;
++    };
+     for (list) |p| try piece(e, p.stream, p.start, p.end, p.save);
+ }
+ 
+-/// A round's finished prompts before their `finishStream` calls (Config.replay_runs, Backend.finals).
++/// A round's finished prompts before their `finishStream` calls (Config.replay_runs, Backend.finals), batched by variant.
+ pub fn prepareFinals(e: *Engine, streams: []const *Stream) !void {
+     try e.settle(); // no prompt work beside a pipelined round in flight
+     if (!e.cfg.replay_runs or streams.len < 2) return;
+     const run = e.backend.vtable.finals orelse return;
+-    return run(e.backend.ptr, streams);
++    for (try e.variantGroups([]const *Stream, streams)) |group| {
++        if (group.len > 1) try run(e.backend.ptr, group);
++    }
+ }
+ 
+ /// A begun stream's prompt is in: first token and drafts; a failure is the host's to discard (Cancelled: released).
+@@ -96,16 +103,24 @@ pub fn finishStreams(e: *Engine, streams: []const *Stream, errs: []?anyerror) !u
+         };
+     }
+     if (reqs.items.len == 0) return 0;
+-    e.backend.draftIn(e.arena.allocator(), reqs.items) catch |x| {
+-        for (joins.items) |i| errs[i] = x;
+-        return 0;
+-    };
+-    for (reqs.items) |r| joinedDrafted(e, r) catch |x| {
+-        for (joins.items) |i| if (streams[i] == r.stream) {
++    for (try e.variantGroups([]const be.DraftRequest, reqs.items)) |group| {
++        if (group.len == 0) continue;
++        e.backend.draftIn(e.arena.allocator(), group) catch |x| {
++            for (joins.items) |i| {
++                if (streams[i].variant == group[0].stream.variant) errs[i] = x;
++            }
++        };
++    }
++    var joined_count: usize = 0;
++    for (reqs.items, joins.items) |r, i| {
++        if (errs[i] != null) continue;
++        joinedDrafted(e, r) catch |x| {
+             errs[i] = x;
++            continue;
+         };
+-    };
+-    return reqs.items.len;
++        joined_count += 1;
++    }
++    return joined_count;
+ }
+ 
+ /// A cancelled stream's lane is released here: the host finishes it without the core.
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 80e3222d..38d25079 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -99,6 +99,7 @@ pub const Spec = struct {
+     sampling: ?Sampling = null,
+     penalties: Penalties = .{}, // where the backend applies them (Backend.VTable.penalties)
+     drafts: bool = true,
++    variant: u1 = 0,
+     proposer: ?Proposer = null,
+     recall: ?*Reader = null, // copies and grafts from the record of earlier requests (lanes/recall.zig)
+     stop_check: ?StopCheck = null,
+@@ -140,6 +141,7 @@ pub const Stream = struct {
+     sampling: ?Sampling,
+     penalties: Penalties = .{},
+     drafts: bool,
++    variant: u1 = 0,
+     proposer: ?Proposer,
+     recall: ?*Reader,
+     stop_check: ?StopCheck,
+@@ -252,6 +254,7 @@ pub const Stream = struct {
+             .sampling = spec.sampling,
+             .penalties = spec.penalties,
+             .drafts = spec.drafts,
++            .variant = spec.variant,
+             .proposer = if (spec.drafts) spec.proposer else null,
+             .recall = if (spec.drafts) spec.recall else null,
+             .stop_check = spec.stop_check,
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 774cf216..9b291ab1 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -14,6 +14,7 @@ const prepared = @import("prepared.zig");
+ const buffers = @import("buffers.zig");
+ const forms = @import("forms.zig");
+ const forms_inplace = @import("forms_inplace.zig");
++const wo_b_variants = @import("wo_b_variants.zig");
+ const ex_stacks = @import("ex_stacks.zig");
+ const longpf = @import("longpf.zig");
+ const run = @import("run.zig");
+@@ -100,6 +101,7 @@ pub const Model = struct {
+     pack: Pack,
+     pl: plan.Plan,
+     weights: load.Weights,
++    wo_b: ?wo_b_variants.Variants = null,
+     aot: cuda.aot.Set,
+     widths: @import("block.zig").Widths,
+     runner: run.Runner,
+@@ -141,6 +143,18 @@ pub const Model = struct {
+         return m.tcfg.rank;
+     }
+ 
++    /// Selects the stock (0) or alternate (1) wo_b weights on this rank. The caller must exclude forward submissions
++    /// and select the same variant on all ranks before resuming.
++    pub fn selectVariant(m: *Model, variant: u1) !void {
++        if (m.wo_b) |*weights| return weights.select(&m.driver, m.stream, variant);
++        if (variant != 0) return error.VariantUnavailable;
++    }
++
++    fn selectVariantLocal(ctx: *anyopaque, variant: u1) !void {
++        const m: *Model = @ptrCast(@alignCast(ctx));
++        try m.selectVariant(variant);
++    }
++
+     /// Loads this rank (TF_TP_RANK / WORLD / DEVICE / MASTER / PORT) of `pack_dir` with `assets` (the module doc).
+     pub fn open(gpa: std.mem.Allocator, io: std.Io, pack_dir: []const u8, assets: []const u8, o: Options) !*Model {
+         try cuda_stage.validateOptions(o);
+@@ -168,6 +182,7 @@ pub const Model = struct {
+         m.slot_pass = null;
+         m.sampler = null;
+         m.grammar = null;
++        m.wo_b = null;
+         m.dev_arena = null;
+         m.supervisor = null;
+         m.carve = null;
+@@ -247,6 +262,10 @@ pub const Model = struct {
+         const float_linear = try @import("serve_knobs.zig").floatLinear(&@import("serve_knobs.zig").env);
+         m.pl = try cuda_stage.buildPlan(gpa, &m.cfg, &m.pack, m.tcfg.rank, world, blocks, o, float_linear);
+         try load.admitPlan(io, &m.cfg, &m.pack, &m.pl);
++        // TF_DSV41_ABLIT_PACK: validate an alternate wo_b graft before uploading ~100 GiB of stock weights.
++        var ablit_pack: ?Pack = if (try @import("sys").environment.path("TF_DSV41_ABLIT_PACK", @import("sys").environment.Process.get(.{}, "TF_DSV41_ABLIT_PACK"))) |dir| try Pack.open(gpa, io, dir) else null;
++        defer if (ablit_pack) |*x| x.deinit();
++        if (ablit_pack) |*x| try wo_b_variants.validate(io, x, &m.pl);
+         m.weights = .{ .gpa = gpa, .digest = false }; // no weights check reads the digests here (load.zig)
+         // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
+         var cache = if (cuda_stage.isStaged(o)) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts));
+@@ -387,6 +406,12 @@ pub const Model = struct {
+             try m.f.upload(m.runner.addressOf(role).?, bytes);
+         }
+         tr.step("forms", cuda.usage(false));
++        if (ablit_pack) |*x| {
++            m.wo_b = try wo_b_variants.Variants.load(gpa, io, x, &m.pl, &m.runner, &bp);
++            m.f.variant_selection = .{ .ctx = m, .select = selectVariantLocal };
++            tr.step("alternate wo_b", cuda.usage(false));
++        }
++        errdefer if (m.wo_b) |*x| x.deinit();
+         // TF_DSV41_L2PF: the prefetch tables from the bound weights and forms (the expert tables above), every rank
+         m.l2pf = try l2pf_mod.install(gpa, &m.f, &m.weights);
+         // no size cap: a 1M limit + 2,048 rows is 538 MB
+@@ -529,6 +554,7 @@ pub const Model = struct {
+         }
+         m.runner.deinit();
+         m.aot.deinit();
++        if (m.wo_b) |*x| x.deinit();
+         m.pl.deinit();
+         m.pack.deinit();
+         if (m.supervisor) |*s| s.stop();
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index b3659e1b..4b20fb0f 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -63,6 +63,7 @@ pub const Lanes = struct {
+     target: iface.Target,
+     pass: iface.Pass,
+     opts: Options,
++    variant_selection: ?struct { ctx: *anyopaque, select: *const fn (*anyopaque, u1) anyerror!void } = null,
+     streams: std.AutoHashMapUnmanaged(*Stream, *St) = .empty,
+     free: std.ArrayList(u32) = .empty,
+     drawn: std.ArrayList(u32) = .empty, // handle -> token
+@@ -179,7 +180,7 @@ pub const Lanes = struct {
+             x.retired[slot] = true;
+             _ = @import("lane_retire.zig").retire(x, st);
+         }
+-        try x.settle();
++        try x.selectVariant(s.variant);
+         if (x.spec) |*sp| sp.forget(slot);
+         x.pass.reset(slot);
+         x.policy.depth.reset(slot);
+@@ -220,7 +221,7 @@ pub const Lanes = struct {
+             x.retired[slot] = true;
+             _ = @import("lane_retire.zig").retire(x, st);
+         }
+-        try x.settle();
++        try x.selectVariant(s.variant);
+         if (x.spec) |*sp| sp.forget(slot);
+         x.pass.reset(slot);
+         x.policy.depth.reset(slot);
+@@ -235,30 +236,38 @@ pub const Lanes = struct {
+     fn piece(ptr: *anyopaque, s: *Stream, start: u64, end: u64, save: bool) anyerror!void {
+         const x = self(ptr);
+         const st = try x.get(s);
+-        try x.settle();
++        try x.selectVariant(s.variant);
+         return x.target.piece(st.slot, s.prompt(), start, end, save);
+     }
+ 
+     /// A round's pieces of several streams: the target's (one forward over their slots' rows where it can).
+     fn roundPieces(ptr: *anyopaque, list: []const be.Backend.Piece) anyerror!void {
+         const x = self(ptr);
+-        try x.settle();
+         var ps: [16]iface.Target.Piece = undefined;
++        if (list.len == 0) return;
+         if (list.len > ps.len) return error.TooManySlots;
++        const variant = list[0].stream.variant;
+         for (list, ps[0..list.len]) |p, *q| {
++            std.debug.assert(p.stream.variant == variant);
+             const st = try x.get(p.stream);
+             q.* = .{ .slot = st.slot, .ids = p.stream.prompt(), .start = p.start, .end = p.end, .save = p.save };
+         }
++        try x.selectVariant(variant);
+         return x.target.runPieces(ps[0..list.len]);
+     }
+ 
+     /// A round's finished prompts before their finishes: the target's shared work (their decoder replays in one run).
+     fn roundFinals(ptr: *anyopaque, streams: []const *Stream) anyerror!void {
+         const x = self(ptr);
+-        try x.settle();
+         var fs: [16]iface.Target.Final = undefined;
++        if (streams.len < 2) return;
+         if (streams.len > fs.len) return error.TooManySlots;
+-        for (streams, fs[0..streams.len]) |s, *q| q.* = .{ .slot = (try x.get(s)).slot, .ids = s.prompt() };
++        const variant = streams[0].variant;
++        for (streams, fs[0..streams.len]) |s, *q| {
++            std.debug.assert(s.variant == variant);
++            q.* = .{ .slot = (try x.get(s)).slot, .ids = s.prompt() };
++        }
++        try x.selectVariant(variant);
+         return x.target.runReplays(fs[0..streams.len]);
+     }
+ 
+@@ -266,7 +275,7 @@ pub const Lanes = struct {
+     fn finish(ptr: *anyopaque, s: *Stream) anyerror!void {
+         const x = self(ptr);
+         const st = try x.get(s);
+-        try x.settle();
++        try x.selectVariant(s.variant);
+         const ids = s.prompt();
+         try x.target.firstMask(st.slot, try first_mask.take(x, st, s));
+         const pick = if (s.logprobs) |k| try x.target.scoredPrompt(st.slot, ids, s.sampling, ids.len, k, &st.first_row, true) else try x.target.finish(st.slot, ids, s.sampling, ids.len);
+@@ -277,7 +286,7 @@ pub const Lanes = struct {
+     fn join(ptr: *anyopaque, s: *Stream) anyerror!bool {
+         const x = self(ptr);
+         const st = try x.get(s);
+-        try x.settle();
++        try x.selectVariant(s.variant);
+         const ids = s.prompt();
+         try x.target.firstMask(st.slot, try first_mask.take(x, st, s));
+         if (try x.target.tail(st.slot, ids, s.sampling, ids.len)) |first_| {
+@@ -322,7 +331,7 @@ pub const Lanes = struct {
+         const st = try x.get(s);
+         if (position != st.len + 1) return error.PositionMismatch;
+         const token = [_]u32{x.value(feed)};
+-        try x.settle();
++        try x.selectVariant(s.variant);
+         if (x.spec) |*sp| sp.clear(); // an undrafted window: no speculation
+         var choice: [1]u32 = undefined;
+         var out = [_][]u32{&choice};
+@@ -340,7 +349,10 @@ pub const Lanes = struct {
+ 
+     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
+         const x = self(ptr);
+-        try x.settle();
++        if (windows.len == 0) return;
++        const variant = windows[0].stream.variant;
++        for (windows) |w| std.debug.assert(w.stream.variant == variant);
++        try x.selectVariant(variant);
+         _ = x.scratch.reset(.retain_capacity);
+         const a = x.scratch.allocator();
+         const segs = try a.alloc(iface.Segment, windows.len);
+@@ -409,6 +421,12 @@ pub const Lanes = struct {
+         if (x.spec) |*sp| try sp.settle(x.pass);
+     }
+ 
++    fn selectVariant(x: *Lanes, variant: u1) !void {
++        try x.settle();
++        if (x.variant_selection) |selection| return selection.select(selection.ctx, variant);
++        if (variant != 0) return error.VariantUnavailable;
++    }
++
+     /// After a window: the next round's pass for its DSpark windows (spec.zig), their kept rows ingested first.
+     fn speculate(x: *Lanes, a: Allocator, windows: []const be.Window, segs: []const iface.Segment, choices: []const []u32) !void {
+         const sp = &x.spec.?;
+@@ -467,7 +485,10 @@ pub const Lanes = struct {
+ 
+     fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+         const x = self(ptr);
+-        try x.settle();
++        if (requests.len == 0) return;
++        const variant = requests[0].stream.variant;
++        for (requests) |r| std.debug.assert(r.stream.variant == variant);
++        try x.selectVariant(variant);
+         _ = x.scratch.reset(.retain_capacity);
+         const a = x.scratch.allocator();
+         const wide = x.wideRound();
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index ecbd24e4..448ec4a4 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -138,6 +138,15 @@ pub const Forward = struct {
+     progress: ?*@import("round_progress.zig").Progress = null,
+     grammar: ?Grammar = null, // structured output (grammar_gpu.zig): grammar masks applied to "w.logits" before a pick
+     calib_marks: std.ArrayList(u64) = .empty, // TF_DSV41_CALIB=measure: a follower's clock at each op_calib_mark
++    variant: u1 = 0,
++    variant_selection: ?VariantSelection = null,
++    /// A failed selection can leave this rank's banks, or a follower's, on either variant. Refuse further work.
++    variant_failed: bool = false,
++
++    pub const VariantSelection = struct {
++        ctx: *anyopaque,
++        select: *const fn (*anyopaque, u1) anyerror!void,
++    };
+ 
+     pub fn init(gpa: std.mem.Allocator, cfg: *const Config, widths: *const block.Widths, opts: block.Options, runner: *run.Runner, comm: tp.collective.Collective) Forward {
+         var o = opts;
+@@ -491,6 +500,18 @@ pub const Forward = struct {
+ 
+     pub const op_calib_mark = fwd_follow.op_calib_mark;
+     pub const op_calib_gather = fwd_follow.op_calib_gather;
++    pub const op_variant = fwd_follow.op_variant;
++
++    /// Select locally before telling followers to switch, before sending any work for the new variant.
++    pub fn selectVariant(f: *Forward, variant: u1) !void {
++        if (f.variant_failed) return error.VariantSwapFailed;
++        if (f.variant == variant) return;
++        const selection = f.variant_selection orelse return error.VariantUnavailable;
++        errdefer f.variant_failed = true;
++        try selection.select(selection.ctx, variant);
++        if (f.leads()) try f.link.?.send(&.{ op_variant, variant });
++        f.variant = variant;
++    }
+     pub const calibMark = fwd_follow.calibMark;
+     pub const calibGather = fwd_follow.calibGather;
+     pub const followCalib = fwd_follow.followCalib;
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 3f75be5e..188e80ea 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -12,6 +12,7 @@ pub const op_window: i64 = 1;
+ pub const op_greedy: i64 = 2;
+ pub const op_keep: i64 = 3;
+ pub const op_stop: i64 = 4;
++pub const op_variant: i64 = 72;
+ pub const op_ds_ingest: i64 = 5;
+ pub const op_ds_propose: i64 = 6;
+ pub const op_prefill: i64 = 7;
+@@ -284,6 +285,10 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+             try f.followCalib(@intCast(msg[1]));
+         },
+         op_stop => return true,
++        op_variant => {
++            if (msg.len != 2 or msg[1] < 0 or msg[1] > 1) return error.BadPlan;
++            try f.selectVariant(@intCast(msg[1]));
++        },
+         op_sess_save => {
+             const x = f.sess orelse return error.BadPlan;
+             try x.save(x.ptr);
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index a4bea8f8..d768702b 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -148,7 +148,7 @@ pub const SchedHost = struct {
+         const h = self(ctx);
+         std.debug.assert(key == h.cur.key);
+         const ss = h.gt.sessions.?;
+-        const x = try ss.find(h.cur.prompt);
++        const x = try ss.findVariant(h.cur.prompt, h.cur.variant);
+         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/serve_cli.zig b/zig/src/families/deepseek_v41/serve_cli.zig
+index ced9b0d2..5f8492c7 100644
+--- a/zig/src/families/deepseek_v41/serve_cli.zig
++++ b/zig/src/families/deepseek_v41/serve_cli.zig
+@@ -22,6 +22,7 @@ pub fn follow(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, assets: []co
+ 
+ fn followLoaded(m: anytype, startup: anytype) !u8 {
+     if (m.rank() == 0) return error.RankZeroServes;
++    if (@TypeOf(m) == *model.Model) se.attachVariantSelection(m);
+     startup(m);
+     std.debug.print("rank {d}: loaded, following rank 0\n", .{m.rank()});
+     try m.f.follow();
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 5623a7b7..1c166762 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -77,6 +77,20 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
+     return .{ .engine = s.engine(), .close = Served.close, .ctx = s, .halt = Served.halt };
+ }
+ 
++pub fn attachVariantSelection(m: *model.Model) void {
++    m.f.variant_selection = .{ .ctx = m, .select = selectWeights };
++}
++
++fn selectWeights(ctx: *anyopaque, variant: u1) anyerror!void {
++    const m: *model.Model = @ptrCast(@alignCast(ctx));
++    return m.selectVariant(variant);
++}
++
++fn selectForwardVariant(ctx: *anyopaque, variant: u1) anyerror!void {
++    const m: *model.Model = @ptrCast(@alignCast(ctx));
++    return m.f.selectVariant(variant);
++}
++
+ pub const Served = struct {
+     gpa: Allocator,
+     io: std.Io,
+@@ -108,6 +122,11 @@ pub const Served = struct {
+         const m = try model.Model.open(gpa, io, dir, assets, .{ .drafts = drafts, .own_prefill = (try model.ownPrefillEnv()), .layers = try model.layersEnv(gpa), .prompt_cache_gib = prompt_cache_gib, .bound = bound });
+         errdefer m.close();
+         if (m.rank() != 0) return error.NotRankZero; // the other ranks run `tf-dsv41 follow`
++        if (startupEnv("TF_DSV41_ABLIT_MODEL_ID") != null and m.wo_b == null) {
++            std.log.scoped(.dsv41).err("TF_DSV41_ABLIT_MODEL_ID is set but TF_DSV41_ABLIT_PACK loaded no alternate weights", .{});
++            return error.VariantUnavailable;
++        }
++        attachVariantSelection(m);
+         const s = try gpa.create(Served);
+         errdefer gpa.destroy(s);
+         s.gpa = gpa;
+@@ -150,6 +169,7 @@ pub const Served = struct {
+         // Only rank 0 allocates; its explicit row plans keep every TP follower on the same windows.
+         const lane_alloc = try @import("sys").environment.read(bool, "TF_DSV41_LANE_ALLOC", false);
+         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = dsettings, .lane_alloc = lane_alloc, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
++        s.x.variant_selection = .{ .ctx = m, .select = selectForwardVariant };
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+         const slot_cap: u32 = if (s.x.policy.depth.set.hybrid.enabled) @intCast(s.x.policy.depth.set.hybrid.max_rows) else 16;
+         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), slot_cap, slot_cap - 1);
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index ad900117..628e8043 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -405,9 +405,15 @@ pub const Sessions = struct {
+     /// sessions.Entry.kind: a prompt's replay point (a turn's end is 0)
+     const prompt_kind: u32 = 1;
+ 
++    /// Keep stock tags unchanged; bit 16 isolates alternate variant sessions in RAM and on disk.
++    fn tagFor(s: *const Sessions, variant: u1) u32 {
++        const base = if (pf.state(s.f).mode == .replay) ced.tag else ced.tag_fast;
++        return base | (@as(u32, variant) << 16);
++    }
++
+     /// The entries' tag (sessions.Tag's CED field): replay entries never resume full ones, nor full ones replay's.
+     fn tag(s: *const Sessions) u32 {
+-        return if (pf.state(s.f).mode == .replay) ced.tag else ced.tag_fast;
++        return s.tagFor(s.f.variant);
+     }
+ 
+     /// The slot empty, its pages back (a session entry may hold them), its reservation gone.
+@@ -426,10 +432,15 @@ pub const Sessions = struct {
+ 
+     /// The longest saved entry that strictly prefixes `prompt` (a row must remain to prefill), null: none.
+     pub fn find(s: *Sessions, prompt: []const u32) !?sessions.store.Hit {
++        return s.findVariant(prompt, s.f.variant);
++    }
++
++    /// Admission may look up a queued request without changing the active weights.
++    pub fn findVariant(s: *Sessions, prompt: []const u32, variant: u1) !?sessions.store.Hit {
+         const ids = try s.gpa.alloc(i32, prompt.len);
+         defer s.gpa.free(ids);
+         for (ids, prompt) |*d, t| d.* = @intCast(t);
+-        const h = (try s.store.find(s.tag(), ids)) orelse return null;
++        const h = (try s.store.find(s.tagFor(variant), ids)) orelse return null;
+         return if (h.pos >= prompt.len) null else h;
+     }
+ 
+@@ -454,6 +465,7 @@ pub const Sessions = struct {
+ 
+     fn resumeHit(s: *Sessions, prompt: []const u32, hit: ?sessions.store.Hit) !Resumed {
+         const h = hit orelse return .{};
++        if (s.store.entry(h.id).tag != s.tag()) return error.SessionVariantMismatch;
+         const n = prompt.len;
+         // out of RAM no tokens are indexed: the history is the prompt's prefix
+         const ids: ?[]const u32 = if (s.store.entry(h.id).ram) null else prompt[0..@intCast(h.pos)];
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 129b57e2..5aa9d912 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -64,6 +64,8 @@ pub const GpuTarget = struct {
+     engram_warm: bool = false,
+     releasing: [16]bool = @splat(false),
+     abandoning: [16]bool = @splat(false),
++    /// Owning variant for turn saves after a different slot has run.
++    slot_variants: [16]u1 = @splat(0),
+     /// TF_DSV41_PIECE_RUNS: rounds whose pieces ran as one multi-segment run
+     piece_runs: u64 = 0,
+     /// TF_DSV41_REPLAY_RUNS: slots whose decoder replay a batched run did (`finish` / `tail` skip it), and the runs
+@@ -133,7 +135,8 @@ pub const GpuTarget = struct {
+         const t = self_(p);
+         const bits = t.takeFirst(slot);
+         if (!available(p, slot)) return error.SlotUnavailable;
+-        if (t.rows) |b| try b.beginPrefill(slot) else if (slot != 0) return error.Slots;
++        try t.onSlot(slot);
++        t.slot_variants[slot] = t.f.variant;
+         if (t.f.opts.trace) try @import("layer_hash_forward.zig").begin(t.f, slot, ids);
+         _ = t.takeReplayed(slot);
+         const keyed = try t.keyedOf(sampling);
+@@ -233,6 +236,7 @@ pub const GpuTarget = struct {
+         const planned = t.admission;
+         t.admission = null;
+         try t.onSlot(slot);
++        t.slot_variants[slot] = t.f.variant;
+         t.tree.clear();
+         const max_new: ?u64 = if (slot < t.max_new.len) t.max_new[slot] else null;
+         if (slot < t.max_new.len) t.max_new[slot] = null;
+@@ -571,6 +575,13 @@ pub const GpuTarget = struct {
+         };
+     }
+     fn releaseNow(t: *GpuTarget, slot: u32) !void {
++        if (slot >= t.slot_variants.len) return error.Slots;
++        if (t.sessions != null and !(t.own_prefill and t.prompt_tail == .verify)) {
++            t.f.selectVariant(t.slot_variants[slot]) catch |e| {
++                std.log.err("sessions: cannot select the variant for slot {d}'s turn save ({t})", .{ slot, e });
++                return t.empty(slot);
++            };
++        }
+         if (t.rows) |b| {
+             if (t.sessions) |ss| if (!(t.own_prefill and t.prompt_tail == .verify)) {
+                 b.saveTurn(slot, ss) catch {
+diff --git a/zig/src/families/deepseek_v41/wo_b_variants.zig b/zig/src/families/deepseek_v41/wo_b_variants.zig
+new file mode 100644
+index 00000000..1c33385e
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/wo_b_variants.zig
+@@ -0,0 +1,143 @@
++//! Alternate backbone wo_b tensors loaded from TF_DSV41_ABLIT_PACK. Both variants stay resident on GPU.
++//! Copy bytes into fixed active addresses so runner bindings, captured graphs, and L2 prefetch tables stay intact.
++//! Each selection is a single device-to-device copy per buffer from the chosen variant's bank.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const Pack = @import("pack.zig").Pack;
++const plan = @import("plan.zig");
++const stage = @import("stage.zig");
++const prepare = @import("prepare.zig");
++const Runner = @import("run.zig").Runner;
++const BufferPlan = @import("buffers.zig").Plan;
++const nowNs = @import("phases.zig").nowNs;
++
++const report_every = 512;
++
++const Entry = struct {
++    active: cuda.DeviceBuffer,
++    bank: [2]cuda.DeviceBuffer, // 0: stock, 1: alternate
++};
++
++pub const Variants = struct {
++    gpa: std.mem.Allocator,
++    entries: std.ArrayList(Entry) = .empty,
++    // Null after a failed copy: active buffers may hold a mix of variants.
++    selected: ?u1 = 0,
++    selections: u64 = 0,
++    settle_ns: u64 = 0,
++    copy_ns: u64 = 0,
++
++    pub fn load(gpa: std.mem.Allocator, io: std.Io, pack: *const Pack, p: *const plan.Plan, r: *const Runner, bp: *const BufferPlan) !Variants {
++        var variants: Variants = .{ .gpa = gpa };
++        errdefer variants.deinit();
++        for (p.layers) |layer| {
++            const group = (try projection(layer)) orelse continue;
++            var nb: [256]u8 = undefined;
++            var arena = std.heap.ArenaAllocator.init(gpa);
++            defer arena.deinit();
++            const a = arena.allocator();
++            const image = try stage.group(a, io, pack, group);
++            const base = try std.fmt.bufPrint(&nb, "L{d}.attn.wo_b", .{layer.index});
++            var name: [256]u8 = undefined;
++            const trellis = r.weights.get(try std.fmt.bufPrint(&name, "{s}.trellis", .{base})) orelse return error.MissingWeight;
++            const raw: cuda.DeviceBuffer = .{ .d = r.d, .ptr = trellis.ptr, .len = trellis.len };
++            const strips = try formTarget(r, bp, try std.fmt.bufPrint(&name, "s.{s}.T", .{base}), raw);
++            const lanes = try formTarget(r, bp, try std.fmt.bufPrint(&name, "s.{s}.lanes", .{base}), raw);
++            const swap_raw = try swapsRaw(raw.ptr, if (strips) |s| s.ptr else null, if (lanes) |l| l.ptr else null);
++            const g = group.form.exl3.part.group;
++            const t = if (strips != null or lanes != null) try prepare.strips(a, image.trellis, g.k_tiles, g.n_tiles, g.words) else &.{};
++            errdefer r.d.synchronize() catch {};
++            for ([_][]const u8{ "suh", "svh" }, [_][]const u8{ image.suh, image.svh }) |suffix, bytes| {
++                const dst = r.weights.get(try std.fmt.bufPrint(&name, "{s}.{s}", .{ base, suffix })) orelse return error.MissingWeight;
++                try variants.upload(.{ .d = r.d, .ptr = dst.ptr, .len = dst.len }, bytes);
++            }
++            if (swap_raw) try variants.upload(raw, image.trellis);
++            if (strips) |dst| try variants.upload(dst, t);
++            if (lanes) |dst| try variants.upload(dst, try prepare.lanes(a, t, g.k_tiles, g.k2()));
++            try r.d.synchronize();
++        }
++        var held: usize = 0;
++        for (variants.entries.items) |entry| held += 2 * entry.active.len;
++        std.log.scoped(.dsv41).info("alternate wo_b: {d} buffers, both variants resident, {d} MiB", .{ variants.entries.items.len, held >> 20 });
++        return variants;
++    }
++
++    fn upload(v: *Variants, dst: cuda.DeviceBuffer, bytes: []const u8) !void {
++        if (bytes.len > dst.len) return error.VariantBufferTooSmall;
++        try v.entries.ensureUnusedCapacity(v.gpa, 1);
++        var stock = try cuda.DeviceBuffer.alloc(dst.d, bytes.len);
++        errdefer stock.free();
++        try stock.copyFrom(0, dst.ptr, bytes.len, null);
++        v.entries.appendAssumeCapacity(.{
++            .active = .{ .d = dst.d, .ptr = dst.ptr, .len = bytes.len },
++            .bank = .{ stock, try cuda.DeviceBuffer.fromHost(dst.d, bytes) },
++        });
++    }
++
++    pub fn select(v: *Variants, d: *const cuda.Driver, stream: cuda.Stream, variant: u1) !void {
++        if ((v.selected orelse return error.VariantSwapFailed) == variant) return;
++        const t0 = nowNs();
++        try d.synchronize();
++        const t1 = nowNs();
++        v.selected = null;
++        errdefer stream.synchronize() catch {};
++        for (v.entries.items) |entry| try entry.active.copyFrom(0, entry.bank[variant].ptr, entry.active.len, stream.handle);
++        try stream.synchronize();
++        v.selected = variant;
++        v.selections += 1;
++        v.settle_ns += t1 - t0;
++        v.copy_ns += nowNs() - t1;
++        if (v.selections % report_every == 0) {
++            const n: f64 = report_every * 1e6;
++            std.log.scoped(.dsv41).info("alternate wo_b: {d} selections, last {d}: settle {d:.2} ms, copy {d:.2} ms each", .{ v.selections, report_every, @as(f64, @floatFromInt(v.settle_ns)) / n, @as(f64, @floatFromInt(v.copy_ns)) / n });
++            v.settle_ns = 0;
++            v.copy_ns = 0;
++        }
++    }
++
++    pub fn deinit(v: *Variants) void {
++        for (v.entries.items) |*entry| for (&entry.bank) |*b| b.free();
++        v.entries.deinit(v.gpa);
++    }
++};
++
++/// Validate the alternate graft before uploading stock weights. Ignore layers outside the splice range.
++pub fn validate(io: std.Io, pack: *const Pack, p: *const plan.Plan) !void {
++    for (p.layers) |layer| {
++        const group = (try projection(layer)) orelse continue;
++        if (group.form != .exl3) return error.IncompatibleVariant;
++        var name: [256]u8 = undefined;
++        const alternate = try pack.group(group.prefix, &name);
++        if (!std.meta.eql(alternate, group.form.exl3.full) or try pack.codebook(io, group.prefix) != .mul1) {
++            std.log.scoped(.dsv41).err("alternate {s}: expected stock EXL3 shape and mul1 codebook", .{group.prefix});
++            return error.IncompatibleVariant;
++        }
++    }
++}
++
++fn projection(layer: plan.LayerPlan) !?plan.GroupPlan {
++    if (layer.index < 10 or layer.index > 35) return null;
++    for (layer.groups) |g| if (g.proj == .wo_b) return g;
++    return error.MissingWeight;
++}
++
++fn formTarget(r: *const Runner, bp: *const BufferPlan, role: []const u8, raw: cuda.DeviceBuffer) !?cuda.DeviceBuffer {
++    const size = bp.sizes.get(role) orelse return null;
++    const addr = r.addressOf(role) orelse return error.Unbound;
++    return .{ .d = r.d, .ptr = addr, .len = if (addr == raw.ptr) @min(size, raw.len) else size };
++}
++
++fn swapsRaw(raw: u64, strips: ?u64, lanes: ?u64) !bool {
++    if (strips != null and strips == lanes) return error.ConflictingVariantForms;
++    return strips != raw and lanes != raw;
++}
++
++test "wo_b uses the form rather than raw bytes at an in-place trellis address" {
++    const expect = std.testing.expect;
++    try expect(try swapsRaw(16, null, null));
++    try expect(try swapsRaw(16, 32, 48));
++    try expect(!try swapsRaw(16, 16, null));
++    try expect(!try swapsRaw(16, null, 16));
++    try std.testing.expectError(error.ConflictingVariantForms, swapsRaw(16, 32, 32));
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 88e9082a..2454774b 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -93,6 +93,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ROUND_PROF", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 logs DeepSeek-V4.1 Metal decode rounds' host and GPU milliseconds by rows)" },
+     .{ .name = "TF_DSV41_SMALL", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 reads a DeepSeek-V4.1 Metal checkpoint's config at its own small shapes)" },
+     .{ .name = "TF_DSV41_ASSETS", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding DeepSeek-V4.1's Engram token map" },
++    .{ .name = "TF_DSV41_ABLIT_PACK", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding alternate wo_b EXL3 tensors" },
++    .{ .name = "TF_DSV41_ABLIT_MODEL_ID", .scope = .dsv41, .kind = .path, .trim = " \t\r\n", .forms = "a nonempty model ID without control characters distinct from the served stock model name" },
+     .{ .name = "TF_DSV41_ENGRAM_DIR", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding DeepSeek-V4.1's packed Engram tables" },
+     .{ .name = "TF_DSV41_ENGRAM_VERIFY", .scope = .metal, .kind = .word, .words = &.{ "sample", "full" }, .forms = "sample or full (full also checks every byte of the Engram tables at boot)" },
+     .{ .name = "TF_DSV41_ENGRAM_CACHE", .scope = .dsv41, .kind = .u32, .forms = "a whole Engram record count a layer from 0 to 4294967295 (default 4194304)" },
+diff --git a/zig/src/server/anthropic.zig b/zig/src/server/anthropic.zig
+index 949fa6ed..c5a3a1d0 100644
+--- a/zig/src/server/anthropic.zig
++++ b/zig/src/server/anthropic.zig
+@@ -90,7 +90,8 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+         }
+         break :blk .{ chat, body };
+     };
+-    var reply: Reply = .{ .a = a, .conn = conn, .model = openai.replyModel(srv, prepared[1]) };
++    const model = openai.resolveModel(srv, &cx, prepared[1]) catch return sendError(conn, a, cx.message, cx.status());
++    var reply: Reply = .{ .a = a, .conn = conn, .model = model.name };
+     reply.init() catch return;
+     var wire: Wire = .{ .reply = &reply };
+     const format_name = translate_mod.formatName(prepared[1]);
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index bccdbaa2..832443ae 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -82,6 +82,8 @@ pub const Input = struct {
+     execution_witness: bool = false,
+     /// The reply continues the final assistant message (continue_final_message, or a Messages prefill): prefill.zig.
+     prefill: bool = false,
++    /// Weight variant selected for this request (0: base/stock, 1: alternate overlay such as abliterated).
++    variant: u1 = 0,
+ 
+     /// The prompt rows the engine computes: ``prompt_logprobs``' alternatives, or echo's ``logprobs`` when more.
+     pub fn promptRows(input: Input) ?u8 {
+@@ -402,6 +404,7 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+         .audios = rendered.audios,
+         .cache_key = rendered.cache_key,
+         .scope = input.scope,
++        .variant = input.variant,
+     };
+     // the latest user turn as a memory query, only for an engine serving learning: off, no extra encode
+     if (srv.info.folded_memory and input.prompt == null and !background and !input.own) {
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index e3d42dbc..afc4112b 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -87,6 +87,26 @@ pub fn wrapError(a: Allocator, body: Value) Allocator.Error!Value {
+     return .{ .object = o };
+ }
+ 
++pub const Model = struct {
++    name: []const u8,
++    variant: u1 = 0,
++};
++
++/// Resolves the requested model name and weight variant. When dual-variant serving is active
++/// (`ablit_model_id != null`), unknown non-empty model strings fail closed instead of silently
++/// falling back to the base model.
++pub fn resolveModel(srv: *const Server, cx: *Cx, body: Value) errors.Refused!Model {
++    const ablit = srv.config.ablit_model_id orelse return .{ .name = replyModel(srv, body), .variant = 0 };
++    const field = body.get("model") orelse return .{ .name = srv.config.served_name, .variant = 0 };
++    if (field == .null) return .{ .name = srv.config.served_name, .variant = 0 };
++    if (field != .string) return cx.refuse("model must be a string");
++    if (std.mem.eql(u8, field.string, ablit)) return .{ .name = ablit, .variant = 1 };
++    for (srv.config.model_ids) |known| {
++        if (std.mem.eql(u8, known, field.string)) return .{ .name = known, .variant = 0 };
++    }
++    return cx.fail(.request, "unknown model '{s}': expected '{s}' or '{s}'", .{ field.string, srv.config.served_name, ablit });
++}
++
+ /// The id a reply names: the one asked for when this endpoint answers to it, else the served name.
+ pub fn replyModel(srv: *const Server, body: Value) []const u8 {
+     if (body.get("model")) |m| if (m == .string) for (srv.config.model_ids) |known| if (std.mem.eql(u8, known, m.string)) return m.string;
+@@ -124,6 +144,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+         if (srv.config.request_log_replies) request_log.appendRequest(cx.a, path, cx.request_id, raw, request_log.file_limit);
+     };
+     const body = try fields.parseNumbers(cx, raw);
++    const resolved_model = try resolveModel(srv, cx, body);
+     try fields.validateModalities(cx, body);
+     const asked = if (is_chat) json.truthyField(body, "logprobs") else body.field("logprobs") != null;
+     const exact_bytes = asked and try @import("logprobs.zig").offered(srv, cx.a);
+@@ -132,7 +153,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+     if (!cx.skip_request_log) if (srv.config.request_log) |path| {
+         if (!srv.config.request_log_replies) request_log.append(cx.a, path, body, request_log.file_limit);
+     };
+-    var input: chat.Input = .{ .fields = undefined, .format = format, .execution_witness = try @import("witness_reply.zig").asked(srv, cx, body) };
++    var input: chat.Input = .{ .fields = undefined, .format = format, .execution_witness = try @import("witness_reply.zig").asked(srv, cx, body), .variant = resolved_model.variant };
+     if (is_chat) {
+         input.messages = try messages.normalizeWith(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.media());
+         input.prefill = try @import("prefill.zig").asked(cx, body, input.messages);
+@@ -192,7 +213,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+         .token_stream = try token_stream.requested(cx, body, streamed, srv.config.cortheon and is_chat),
+         .separate_usage = options != null and options.? == .object and json.truthyField(options.?, "include_usage"),
+         .policy = policy,
+-        .named = replyModel(srv, body),
++        .named = resolved_model.name,
+         .prompts = prompts,
+         .choices = n,
+     };
+diff --git a/zig/src/server/responses_request.zig b/zig/src/server/responses_request.zig
+index 9776b91c..492beb83 100644
+--- a/zig/src/server/responses_request.zig
++++ b/zig/src/server/responses_request.zig
+@@ -4,6 +4,7 @@ const json = @import("json");
+ const errors = @import("errors.zig");
+ const http_body = @import("http_body.zig");
+ const responses = @import("responses.zig");
++const openai = @import("openai.zig");
+ const translate_mod = @import("responses_translate.zig");
+ const store_mod = @import("responses_store.zig");
+ const Server = @import("server.zig").Server;
+@@ -33,6 +34,10 @@ pub fn request(srv: *Server, conn: *Conn, a: Allocator, cx: *Cx) ?Request {
+         responses.refuse(conn, a, "previous_response_id names a background response still in progress: poll it until it ends", 400, "previous_response_id");
+         return null;
+     };
++    _ = openai.resolveModel(srv, cx, body) catch {
++        responses.refuse(conn, a, cx.message, cx.status(), "model");
++        return null;
++    };
+     const history: store_mod.History = .{ .store = &srv.store, .io = srv.io, .owner = conn.key_digest };
+     const t = translate_mod.translateMode(cx, body, history, srv.config.responses_strict) catch return untranslated(conn, a, cx.message);
+     return .{ .body = body, .t = t };
+diff --git a/zig/src/server/serve.zig b/zig/src/server/serve.zig
+index d22a539a..c2d14814 100644
+--- a/zig/src/server/serve.zig
++++ b/zig/src/server/serve.zig
+@@ -172,6 +172,19 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+             if (std.mem.eql(u8, seen, id)) break;
+         } else ids.append(a, id) catch return 1;
+     };
++    const ablit_model_id: ?[]const u8 = blk: {
++        const raw = env(s, "TF_DSV41_ABLIT_MODEL_ID") orelse break :blk null;
++        const id = std.mem.trim(u8, raw, " \t\r\n");
++        if (id.len == 0) break :blk null;
++        for (ids.items) |seen| {
++            if (std.mem.eql(u8, seen, id)) {
++                std.debug.print("tensorfold: TF_DSV41_ABLIT_MODEL_ID '{s}' must differ from --name and every --alias\n", .{id});
++                return 1;
++            }
++        }
++        ids.append(a, id) catch return 1;
++        break :blk id;
++    };
+     var bad_id: []const u8 = "";
+     const backgrounds = namedBackgrounds(a, args.name_priority, ids.items, &bad_id) catch |err| switch (err) {
+         error.OutOfMemory => return 1,
+@@ -212,6 +225,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+         .voice = .{ .dir = args.voices, .default = args.default_voice, .inline_voices = args.voice.inline_voices, .manage = args.voice.manage },
+         .zonos = args.zonos,
+         .model_ids = ids.items,
++        .ablit_model_id = ablit_model_id,
+         .background_ids = backgrounds,
+         .default_max_tokens = args.max_tokens,
+         .clamp_max_tokens = args.clamp_max_tokens,
+diff --git a/zig/src/server/server_config.zig b/zig/src/server/server_config.zig
+index 6b3302b8..550cf8f6 100644
+--- a/zig/src/server/server_config.zig
++++ b/zig/src/server/server_config.zig
+@@ -23,6 +23,8 @@ pub const Config = struct {
+     zonos: @import("zonos_steer.zig").Paths = .{}, // --steer-bundle and the other ZONOS3 Mini files
+     /// The served name first, then aliases, without repeats.
+     model_ids: []const []const u8,
++    /// Optional alternate weight variant model id (TF_DSV41_ABLIT_MODEL_ID); when set, also present in model_ids.
++    ablit_model_id: ?[]const u8 = null,
+     /// Ids a request may name for background priority by default (--name-priority); each is in model_ids.
+     background_ids: []const []const u8 = &.{},
+     default_max_tokens: i64 = 4096,
+diff --git a/zig/src/server/warm.zig b/zig/src/server/warm.zig
+index 962f0ea7..74c94b6b 100644
+--- a/zig/src/server/warm.zig
++++ b/zig/src/server/warm.zig
+@@ -78,7 +78,7 @@ fn start(srv: *Server, input: chat.Input, sent: Value, reasoning: ?[]const u8, t
+     if (prompt.len == 0 or (srv.info.context_window > 0 and prompt.len >= srv.info.context_window)) return;
+     const system_len = prompt_mod.systemPrefixLen(srv, &cx, .{ .array = warm_prompt.messages }, input.tools, prompt, thinking, effort);
+     // its states count as the reply's request's: they supersede none of that turn's own until a later turn does
+-    p.request = .{ .prompt = prompt, .max_tokens = 0, .background = true, .born = @intCast(prompt_len), .history_len = @intCast(prompt.len), .rewind_len = if (pictures != null or clips != null) 0 else @intCast(prompt_mod.rewindLen(srv, &cx, .{ .array = warm_prompt.messages }, input.messages.array.len, input.tools, prompt, thinking, effort)), .chunks = try srv.chunks.request(a, prompt, system_len), .decode_spans = try prompt_mod.replySpans(srv, &cx, prompt) };
++    p.request = .{ .prompt = prompt, .max_tokens = 0, .background = true, .born = @intCast(prompt_len), .history_len = @intCast(prompt.len), .rewind_len = if (pictures != null or clips != null) 0 else @intCast(prompt_mod.rewindLen(srv, &cx, .{ .array = warm_prompt.messages }, input.messages.array.len, input.tools, prompt, thinking, effort)), .chunks = try srv.chunks.request(a, prompt, system_len), .decode_spans = try prompt_mod.replySpans(srv, &cx, prompt), .variant = input.variant };
+     p.request.scope = input.scope; // #2349: a scoped reply is kept in its own scope's store, never the shared one
+     if (pictures) |x| {
+         p.request.images = x.images;
+-- 
+2.56.1
+

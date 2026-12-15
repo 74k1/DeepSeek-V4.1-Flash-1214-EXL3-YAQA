@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Smoke-test a running DeepSeek-V4.1-Flash-1214 endpoint (models + arithmetic canary
-# + optional OpenAI `prediction` copy-drafting check from MiaAI-Lab patch 0072).
+# Smoke-test a running DeepSeek-V4.1-Flash-1214 endpoint (/v1/models discovery,
+# deterministic arithmetic canary, and optional OpenAI `prediction` copy-drafting).
 #
 # Usage:
 #   ./serve/smoke_test.sh [API_URL] [MODEL_ID] [--with-prediction]

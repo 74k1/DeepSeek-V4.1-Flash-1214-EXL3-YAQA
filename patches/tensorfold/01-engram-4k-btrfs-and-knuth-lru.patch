@@ -1,0 +1,373 @@
+From 2b53948de9e05d7b1a1b192051e8c54e4540685f Mon Sep 17 00:00:00 2001
+From: 74k1 <74k1@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 11:13:42 +0100
+Subject: [PATCH 1/6] 01-engram-4k-btrfs-and-knuth-lru: 4 KiB O_DIRECT
+ alignment and zero-tombstone backward-shift LRU map
+
+---
+ .../families/deepseek_v41/engram_dio_test.zig |  16 +-
+ zig/src/families/deepseek_v41/engram_io.zig   | 162 +++++++++++++++++-
+ .../families/deepseek_v41/engram_probe.zig    |   2 +-
+ zig/src/families/deepseek_v41/engram_rows.zig |   3 +-
+ .../deepseek_v41/engram_rows_linux.zig        |   3 +-
+ .../deepseek_v41/engram_rows_test.zig         |  29 ++--
+ 6 files changed, 182 insertions(+), 33 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/engram_dio_test.zig b/zig/src/families/deepseek_v41/engram_dio_test.zig
+index 63404e6c..f0528435 100644
+--- a/zig/src/families/deepseek_v41/engram_dio_test.zig
++++ b/zig/src/families/deepseek_v41/engram_dio_test.zig
+@@ -68,9 +68,9 @@ test "engram rows: a disk whose direct reads need 4 KiB reads its shard buffered
+     dio.test_pread = Disk.pread;
+     defer dio.test_pread = null;
+     defer Disk.unit = 0;
+-    // each mode's extents on today's disk: a 512-byte disk and a 4 KiB one read the same
++    // each mode's extents on today's disk: 512-byte and 4 KiB disks run direct; an 8 KiB disk falls back buffered
+     var base: [4][2]u64 = undefined;
+-    for ([_]u64{ 0, 512, 4096 }) |unit| for ([_]Mode{ .sync, .pool, .uring, .aio }, &base) |mode, *b| {
++    for ([_]u64{ 0, 512, 4096, 8192 }) |unit| for ([_]Mode{ .sync, .pool, .uring, .aio }, &base) |mode, *b| {
+         Disk.unit = unit;
+         Disk.refused.store(0, .monotonic);
+         Disk.taken.store(0, .monotonic);
+@@ -85,13 +85,13 @@ test "engram rows: a disk whose direct reads need 4 KiB reads its shard buffered
+             try testing.expectEqual(s.sha, fixture.sha(out));
+         }
+         if (unit == 0) b.* = .{ r.stats.reads, r.stats.bytes } else try testing.expectEqual(b.*, [2]u64{ r.stats.reads, r.stats.bytes });
+-        // the 4 KiB disk refused one read, the check at open, and served none direct; the others refused none
+-        const four = unit == 4096;
+-        try testing.expectEqual(!four, t.direct);
+-        try testing.expectEqual(!four, isDirect(t.fd));
+-        try testing.expectEqual(@as(u32, @intFromBool(four)), Disk.refused.load(.monotonic));
++        // the 8 KiB disk refused one read, the check at open, and served none direct; 512B and 4 KiB refused none
++        const over = unit == 8192;
++        try testing.expectEqual(!over, t.direct);
++        try testing.expectEqual(!over, isDirect(t.fd));
++        try testing.expectEqual(@as(u32, @intFromBool(over)), Disk.refused.load(.monotonic));
+         // open's check and header read, then the serial and threaded reads of the rows
+         const taken = Disk.taken.load(.monotonic);
+-        if (four) try testing.expectEqual(@as(u32, 0), taken) else if (mode == .sync or mode == .pool) try testing.expect(taken > 2);
++        if (over) try testing.expectEqual(@as(u32, 0), taken) else if (mode == .sync or mode == .pool) try testing.expect(taken > 2);
+     };
+ }
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index a1703877..ae224b97 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -46,13 +46,158 @@ pub const Batch = struct {
+ const Entry = union(enum) { ready: u32, pending: u32 };
+ const none: u32 = std.math.maxInt(u32);
+ 
++/// Open-addressed linear-probing hash table with Knuth Algorithm R backward-shift deletion.
++/// Never leaves tombstones, eliminating synchronous full-table rehash pauses during decode.
++pub const BackshiftMap = struct {
++    const empty_key: u64 = std.math.maxInt(u64);
++
++    keys: []u64 = &.{},
++    vals: []Entry = &.{},
++    len: u32 = 0,
++
++    pub const empty: BackshiftMap = .{};
++
++    fn hash(x: u64) usize {
++        var h = x;
++        h ^= h >> 30;
++        h *%= 0xbf58476d1ce4e5b9;
++        h ^= h >> 27;
++        h *%= 0x94d049bb133111eb;
++        h ^= h >> 31;
++        return @truncate(h);
++    }
++
++    pub fn deinit(m: *BackshiftMap, gpa: std.mem.Allocator) void {
++        if (m.keys.len > 0) {
++            gpa.free(m.keys);
++            gpa.free(m.vals);
++        }
++        m.* = .empty;
++    }
++
++    pub fn count(m: *const BackshiftMap) u32 {
++        return m.len;
++    }
++
++    pub fn capacity(m: *const BackshiftMap) u32 {
++        return @intCast(m.keys.len);
++    }
++
++    pub fn freeCount(m: *const BackshiftMap) usize {
++        return m.keys.len - m.len;
++    }
++
++    pub fn ensureUnusedCapacity(m: *BackshiftMap, gpa: std.mem.Allocator, extra: u32) !void {
++        const need: u64 = @as(u64, m.len) + @as(u64, extra);
++        if (need == 0) return;
++        const cur: u64 = m.keys.len;
++        if (cur > 0 and need * 10 <= cur * 7 and need < cur) return;
++        const min_slots = try std.math.divCeil(u64, try std.math.mul(u64, need, 10), 7);
++        var cap: usize = @max(@as(usize, 16), m.keys.len);
++        while (@as(u64, cap) < min_slots or @as(u64, cap) <= need) {
++            cap = try std.math.mul(usize, cap, 2);
++        }
++        const nk = try gpa.alloc(u64, cap);
++        errdefer gpa.free(nk);
++        const nv = try gpa.alloc(Entry, cap);
++        @memset(nk, empty_key);
++        const mask = cap - 1;
++        for (m.keys, m.vals) |k, v| {
++            if (k == empty_key) continue;
++            var i = hash(k) & mask;
++            while (nk[i] != empty_key) i = (i + 1) & mask;
++            nk[i] = k;
++            nv[i] = v;
++        }
++        if (m.keys.len > 0) {
++            gpa.free(m.keys);
++            gpa.free(m.vals);
++        }
++        m.keys = nk;
++        m.vals = nv;
++    }
++
++    pub fn get(m: *const BackshiftMap, key: u64) ?Entry {
++        if (m.keys.len == 0 or key == empty_key) return null;
++        const mask = m.keys.len - 1;
++        var i = hash(key) & mask;
++        while (true) {
++            const k = m.keys[i];
++            if (k == key) return m.vals[i];
++            if (k == empty_key) return null;
++            i = (i + 1) & mask;
++        }
++    }
++
++    pub fn getPtr(m: *BackshiftMap, key: u64) ?*Entry {
++        if (m.keys.len == 0 or key == empty_key) return null;
++        const mask = m.keys.len - 1;
++        var i = hash(key) & mask;
++        while (true) {
++            const k = m.keys[i];
++            if (k == key) return &m.vals[i];
++            if (k == empty_key) return null;
++            i = (i + 1) & mask;
++        }
++    }
++
++    pub fn contains(m: *const BackshiftMap, key: u64) bool {
++        return m.get(key) != null;
++    }
++
++    pub fn putAssumeCapacity(m: *BackshiftMap, key: u64, val: Entry) void {
++        std.debug.assert(key != empty_key and m.keys.len > 0 and m.len < m.keys.len);
++        const mask = m.keys.len - 1;
++        var i = hash(key) & mask;
++        while (true) {
++            const k = m.keys[i];
++            if (k == key) {
++                m.vals[i] = val;
++                return;
++            }
++            if (k == empty_key) {
++                m.keys[i] = key;
++                m.vals[i] = val;
++                m.len += 1;
++                return;
++            }
++            i = (i + 1) & mask;
++        }
++    }
++
++    pub fn remove(m: *BackshiftMap, key: u64) bool {
++        if (m.keys.len == 0 or key == empty_key) return false;
++        const mask = m.keys.len - 1;
++        var hole = hash(key) & mask;
++        while (true) {
++            const k = m.keys[hole];
++            if (k == key) break;
++            if (k == empty_key) return false;
++            hole = (hole + 1) & mask;
++        }
++        m.len -= 1;
++        var scan = (hole + 1) & mask;
++        while (m.keys[scan] != empty_key) {
++            const home = hash(m.keys[scan]) & mask;
++            if (((hole -% home) & mask) < ((scan -% home) & mask)) {
++                m.keys[hole] = m.keys[scan];
++                m.vals[hole] = m.vals[scan];
++                hole = scan;
++            }
++            scan = (scan + 1) & mask;
++        }
++        m.keys[hole] = empty_key;
++        return true;
++    }
++};
++
+ /// One layer's shard and record cache.
+ pub const Table = struct {
+     fd: linux.fd_t,
+     direct: bool,
+     h: Header,
+     size: u64,
+-    map: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
++    map: BackshiftMap = .empty,
+     /// cap records, their ids, and the LRU links (head: most recent)
+     recs: []u8,
+     ids: []u64,
+@@ -61,7 +206,6 @@ pub const Table = struct {
+     used: u32 = 0,
+     head: u32 = none,
+     tail: u32 = none,
+-    /// keys removed since the map was last rehashed: each left a tombstone that a missing key's probe walks past
+     dead: u32 = 0,
+ 
+     pub fn unlink(t: *Table, s: u32) void {
+@@ -89,13 +233,9 @@ pub const Table = struct {
+         return s;
+     }
+ 
+-    /// std's tombstones never clear and keys fill 80 %: rehash at a tenth, so a tenth of the map always stays free.
++    /// Backward-shift deletion leaves zero tombstones and never triggers a synchronous rehash.
+     pub fn drop(t: *Table, x: u64) void {
+-        if (!t.map.remove(x)) return;
+-        t.dead += 1;
+-        if (@as(u64, t.dead) * 10 < t.map.capacity()) return;
+-        t.map.rehash(std.hash_map.AutoContext(u64){});
+-        t.dead = 0;
++        _ = t.map.remove(x);
+     }
+ };
+ 
+@@ -285,7 +425,11 @@ pub fn tableStorage(gpa: std.mem.Allocator, fd: linux.fd_t, direct: bool, h: Hea
+     const prev = try gpa.alloc(u32, cap);
+     errdefer gpa.free(prev);
+     const next = try gpa.alloc(u32, cap);
+-    const t: Table = .{ .fd = fd, .direct = direct, .h = h, .size = size, .recs = recs, .ids = ids, .prev = prev, .next = next };
++    errdefer gpa.free(next);
++    var map: BackshiftMap = .empty;
++    errdefer map.deinit(gpa);
++    if (cap > 0) try map.ensureUnusedCapacity(gpa, cap);
++    const t: Table = .{ .fd = fd, .direct = direct, .h = h, .size = size, .map = map, .recs = recs, .ids = ids, .prev = prev, .next = next };
+     return t;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/engram_probe.zig b/zig/src/families/deepseek_v41/engram_probe.zig
+index 5eadd3f4..75662363 100644
+--- a/zig/src/families/deepseek_v41/engram_probe.zig
++++ b/zig/src/families/deepseek_v41/engram_probe.zig
+@@ -40,7 +40,7 @@ const RawArgs = struct { s: Shard, n: usize, seed: u64, lat: []u64 };
+ fn rawWorker(a: RawArgs) void {
+     var prng = std.Random.DefaultPrng.init(a.seed);
+     const rnd = prng.random();
+-    var buf: [2048]u8 align(4096) = undefined;
++    var buf: [2 * er.sector]u8 align(4096) = undefined;
+     for (a.lat[0..a.n]) |*l| {
+         const row = rnd.intRangeLessThan(u64, a.s.lo, a.s.hi);
+         const b0 = er.header_bytes + (row - a.s.lo) * er.row_bytes;
+diff --git a/zig/src/families/deepseek_v41/engram_rows.zig b/zig/src/families/deepseek_v41/engram_rows.zig
+index 4503a9a4..5c094941 100644
+--- a/zig/src/families/deepseek_v41/engram_rows.zig
++++ b/zig/src/families/deepseek_v41/engram_rows.zig
+@@ -4,7 +4,8 @@ const std = @import("std");
+ 
+ pub const magic: u64 = 0x31344E4531565344; // "DSV41EN1"; file `<dir>/engram-l<layer>-r<rank>of<world>.bin`
+ pub const header_bytes: u64 = 4096; // 6 little-endian u64: magic, layer, lo, hi, total rows, row bytes
+-pub const sector: u64 = 512;
++// 4 KiB direct I/O alignment: Btrfs and 4Kn NVMe namespaces refuse 512-byte O_DIRECT reads with EINVAL.
++pub const sector: u64 = 4096;
+ pub const row_bytes: u64 = 264; // 256 e4m3 values and 8 UE8M0 scales (one a 32)
+ pub const values = 256;
+ pub const merge_gap: u64 = 4096; // holes up to this merged into one extent
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index 7efcdc06..0bb8fcf5 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -194,7 +194,8 @@ pub const Rows = struct {
+         for (r.batches.items) |*b| {
+             if (!b.in_use or b.left > 0) continue;
+             const t = &r.tables[b.table];
+-            const keep = !b.failed and b.rows.len <= r.cap / 4;
++            // Cap bulk read-through admission so prefill sweeps do not flush a larger decode LRU cache.
++            const keep = !b.failed and b.rows.len <= @min(r.cap / 4, 16384);
+             // a settle on another table never drops it: segments read layer 1 then 14, so the next 14 batch sees both
+             if (!keep and !b.failed and !b.read and (b.unread < 1 or li != b.table)) {
+                 if (li == b.table) b.unread += 1;
+diff --git a/zig/src/families/deepseek_v41/engram_rows_test.zig b/zig/src/families/deepseek_v41/engram_rows_test.zig
+index 8c10260e..6fe3e870 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_test.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_test.zig
+@@ -139,6 +139,13 @@ test "engram rows: issued ahead, then waited for; bulk reads past the cache; evi
+         defer r.close();
+         const s = fx.sets[1];
+         try r.issue(0, s.idx);
++        for (r.batches.items) |batch| {
++            for (batch.ext) |extent| {
++                try testing.expectEqual(@as(u64, 0), extent.off % 4096);
++                try testing.expectEqual(@as(u64, 0), extent.len % 4096);
++                try testing.expectEqual(@as(usize, 0), extent.at % 4096);
++            }
++        }
+         try testing.expectEqual(@as(u64, s.idx.len), r.stats.issued);
+         try r.issue(0, s.idx); // nothing new: every row is in flight or cached
+         try testing.expectEqual(@as(u64, s.idx.len), r.stats.issued);
+@@ -331,11 +338,7 @@ test "engram lookback: the tail, then the kept rows of the window in flight" {
+ 
+ /// Slots of the record map that hold neither a key nor a tombstone: a lookup that misses probes until it finds one.
+ fn freeSlots(r: *const er.Rows) usize {
+-    const m = &r.tables[0].map;
+-    const meta = m.metadata orelse return 0;
+-    var n: usize = 0;
+-    for (meta[0..m.capacity()]) |x| n += @intFromBool(x.isFree());
+-    return n;
++    return r.tables[0].map.freeCount();
+ }
+ 
+ test "engram rows: a long run of bulk reads and evictions leaves the record map free slots (no probe of the whole map)" {
+@@ -411,19 +414,19 @@ test "engram rows: TF_DSV41_ENGRAM_REAP_BATCH keeps single-completion waits by d
+     const eio = @import("engram_io.zig");
+     const a = testing.allocator;
+     const io = testing.io;
+-    const fx: Fx = .{ .lo = 1000, .rows = 512, .total = 2000, .sets = undefined };
++    const fx: Fx = .{ .lo = 1000, .rows = 1024, .total = 2048, .sets = undefined };
+     var q_wait: [8]i64 = undefined;
+     var q_drain: [8]i64 = undefined;
+     var q_close: [8]i64 = undefined;
+     var q_fail: [8]i64 = undefined;
+     var q_fail_close: [8]i64 = undefined;
+     for (0..8) |i| {
+-        const step: i64 = @intCast(i * 32);
++        const step: i64 = @intCast(i * 48);
+         q_wait[i] = 1000 + step;
+         q_drain[i] = 1008 + step;
+         q_close[i] = 1016 + step;
+-        q_fail[i] = 1256 + step;
+-        q_fail_close[i] = 1264 + step;
++        q_fail[i] = 1512 + step;
++        q_fail_close[i] = 1520 + step;
+     }
+     const out = try a.alloc(u16, 8 * 256);
+     defer a.free(out);
+@@ -472,8 +475,8 @@ test "engram rows: TF_DSV41_ENGRAM_REAP_BATCH keeps single-completion waits by d
+         try eio.drain(r, 0);
+         try testing.expectEqual(@as(u32, 8), r.stats.reap_max_ask);
+         try testing.expectEqual(@as(u32, 0), r.batches.items[0].left);
+-        // Truncate shard midway through row 1400 so q_fail mixes valid extents and short-read extents.
+-        var end = er.header_bytes + 400 * er.row_bytes + 100;
++        // Truncate shard midway through row 1700 so q_fail mixes valid extents and short-read extents.
++        var end = er.header_bytes + 700 * er.row_bytes + 100;
+         if (end % er.sector == 0) end += 1;
+         {
+             const f = try tmp.dir.openFile(io, "engram-l1-r0of2.bin", .{ .mode = .read_write });
+@@ -481,8 +484,8 @@ test "engram rows: TF_DSV41_ENGRAM_REAP_BATCH keeps single-completion waits by d
+             try f.setLength(io, end);
+         }
+         try testing.expectError(error.EngramReadFailed, r.rows(0, &q_fail, 256, out));
+-        try r.rows(0, &.{1260}, 256, out[0..256]);
+-        try testing.expectEqual(r.lut[@as(usize, recordByte(1260, 256)) << 8 | recordByte(1260, 0)], out[0]);
++        try r.rows(0, &.{1516}, 256, out[0..256]);
++        try testing.expectEqual(r.lut[@as(usize, recordByte(1516, 256)) << 8 | recordByte(1516, 0)], out[0]);
+         try testing.expectError(error.EngramReadFailed, r.rows(0, &.{q_fail[7]}, 256, out[0..256]));
+         try r.issue(0, &q_fail_close);
+         try r.closeChecked();
+-- 
+2.56.1
+

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Launch DeepSeek-V4.1-Flash-1214 (Smart-YAQA EXL3) via Docker on 2x DGX Sparks.
 #
-# Supports both the MiaAI-Lab GB10/TP2 profile (serve/env.spark.example) and
-# Jayleaton's 0001-0095 profile (serve/env.jayleaton.example).
+# Uses the unified vanilla ashhart/TensorFold @ 0d6f7697 + 8-patch engine
+# (serve/env.spark.example). Supports concurrent Stock + -Ablit serving in one
+# rank pair when ABLIT_MODEL_DIR is set.
 #
 # Usage:
 #   ./serve/run_rank.sh 1                 # on worker (rank 1)
 #   ./serve/run_rank.sh 0                 # on head (rank 0)
-#   ./serve/run_rank.sh 0 --check-aot     # verify AOT Triton coverage before boot
+#   ./serve/run_rank.sh 0 --check-aot     # emit aot-needs for this serving profile
 #   ./serve/run_rank.sh 0 --dry-run       # print docker run command without starting
 set -euo pipefail
 
@@ -17,7 +18,7 @@ MODE="${2:-}"
 [[ "${RANK}" == "0" || "${RANK}" == "1" ]] || { echo "rank must be 0 or 1" >&2; exit 2; }
 
 CONFIG="${CONFIG:-${SCRIPT_DIR}/spark.env}"
-[[ -f "${CONFIG}" ]] || { echo "Missing ${CONFIG}. Copy serve/env.spark.example (or serve/env.jayleaton.example) to serve/spark.env." >&2; exit 2; }
+[[ -f "${CONFIG}" ]] || { echo "Missing ${CONFIG}. Copy serve/env.spark.example to serve/spark.env first." >&2; exit 2; }
 
 # Preserve caller-supplied overrides (used by start.sh for rank 1 remote launch).
 _ov_model="${MODEL_DIR:-}"
@@ -34,7 +35,6 @@ _ov_ablit="${ABLIT_MODEL_DIR-__UNSET__}"
 _ov_secret="${RANK_SECRET_FILE:-}"
 _ov_seccomp="${SECCOMP_PROFILE:-}"
 _ov_image="${IMAGE:-}"
-_ov_vision="${VISION_SIDECAR:-}"
 
 set -a
 # shellcheck disable=SC1090
@@ -55,9 +55,8 @@ set +a
 [[ -n "${_ov_secret}" ]] && RANK_SECRET_FILE="${_ov_secret}"
 [[ -n "${_ov_seccomp}" ]] && SECCOMP_PROFILE="${_ov_seccomp}"
 [[ -n "${_ov_image}" ]] && IMAGE="${_ov_image}"
-[[ -n "${_ov_vision}" ]] && VISION_SIDECAR="${_ov_vision}"
 export MODEL_DIR ENGRAM_DIR ASSETS_DIR PREPARED_DIR STATE_DIR CACHE_DIR \
-  NCCL_IB_HCA TF_TP_ROCE_HCA TF_TP_MASTER NCCL_SOCKET_IFNAME ABLIT_MODEL_DIR RANK_SECRET_FILE SECCOMP_PROFILE IMAGE VISION_SIDECAR
+  NCCL_IB_HCA TF_TP_ROCE_HCA TF_TP_MASTER NCCL_SOCKET_IFNAME ABLIT_MODEL_DIR RANK_SECRET_FILE SECCOMP_PROFILE IMAGE
 
 for key in IMAGE TF_TP_MASTER NCCL_SOCKET_IFNAME NCCL_IB_HCA MODEL_DIR ENGRAM_DIR ASSETS_DIR PREPARED_DIR STATE_DIR CACHE_DIR; do
   [[ -n "${!key:-}" ]] || { echo "Set ${key} in ${CONFIG}" >&2; exit 2; }
@@ -72,8 +71,7 @@ for key in TF_TP_MASTER NCCL_SOCKET_IFNAME NCCL_IB_HCA; do
   fi
 done
 
-# Guardrail from MiaAI-Lab #65/#63: off-grid KV pool sizes under CUDA graphs
-# can trigger MissingTritonVariant past 262,144 tokens.
+# Off-grid KV pool sizes under CUDA graphs can trigger MissingTritonVariant past 262,144 tokens.
 POOL_CHECK="${TF_DSV41_POOL_TOKENS:-${TF_DSV41_CONTEXT:-1048576}}"
 if [[ "${TF_DSV41_GRAPHS:-1}" == "1" ]] && (( POOL_CHECK % 4096 != 0 )); then
   echo "ERROR: TF_DSV41_POOL_TOKENS (${POOL_CHECK}) must be a multiple of 4096 when TF_DSV41_GRAPHS=1 (e.g. 2097152)." >&2
@@ -84,26 +82,17 @@ fi
 envs=()
 while IFS='=' read -r key value; do
   case "${key}" in
-    TF_TP_WORLD|TF_TP_RANK|TF_TP_DEVICE|TF_TP_MASTER|TF_TP_PORT|TF_TP_ROCE_HCA|TF_TP_KERNEL_IMAGE|TF_DSV41_ABLIT_PACK|TF_RANK_SECRET_FILE|TF_COMM_BACKEND)
+    TF_DSV41_THINKING|TF_TP_WORLD|TF_TP_RANK|TF_TP_DEVICE|TF_TP_MASTER|TF_TP_PORT|TF_TP_ROCE_HCA|TF_TP_KERNEL_IMAGE|TF_DSV41_ABLIT_PACK|TF_RANK_SECRET_FILE|TF_COMM_BACKEND)
       continue
       ;;
-    TF_DSV41_VISION_*)
-      if [[ "${VISION_SIDECAR:-0}" == "1" ]]; then
-        envs+=(-e "${key}=${value}")
-      fi
-      ;;
-    TF_DSV41_*|TF_TP_*|GLM53_TF_*|NCCL_*|TF_EXPERIMENTAL|TENSORFOLD_TOOL_GRAMMAR|TF_DRAIN_S|TF_SSE_KEEPALIVE_S|HF_HUB_OFFLINE)
+    TF_DSV41_*|TF_TP_*|NCCL_*|TF_EXPERIMENTAL|TENSORFOLD_TOOL_GRAMMAR|TF_DRAIN_S|TF_SSE_KEEPALIVE_S|HF_HUB_OFFLINE)
       envs+=(-e "${key}=${value}")
       ;;
   esac
 done < <(env | LC_ALL=C sort)
 
-if [[ "${VISION_SIDECAR:-0}" == "1" && -z "${TF_DSV41_VISION_ADDR:-}" ]]; then
-  envs+=(-e "TF_DSV41_VISION_ADDR=127.0.0.1:18950")
-fi
-
 FOLLOWER_BIN="${FOLLOWER_BIN:-tf-dsv41}"
-AOT_BIN="${AOT_BIN:-${FOLLOWER_BIN}}"
+AOT_BIN="${AOT_BIN:-tf-dsv41-assets}"
 SECCOMP_PROFILE="${SECCOMP_PROFILE:-${SCRIPT_DIR}/seccomp-io-uring.json}"
 RANK_SECRET_FILE="${RANK_SECRET_FILE:-${STATE_DIR}/rank-secret}"
 

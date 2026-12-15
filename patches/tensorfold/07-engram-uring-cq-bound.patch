@@ -1,0 +1,93 @@
+From: 74k1 <74k1@users.noreply.github.com>
+Subject: [PATCH 07/08] engram_io: bound io_uring in-flight reads to CQ size
+
+Track in-flight reads on the io_uring instance (queued SQEs minus reaped CQEs)
+and submit + reap(1) before queuing a new read whenever ring_in_flight reaches
+the CQ ring capacity (g.cq.cqes.len). Prevents CQ ring overflow and permanent
+-EBADR drops under long 32K prefill sweeps, with a host test verifying a single
+batch exceeding CQ size completes with zero CQ overflow.
+
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -29,6 +29,7 @@
+     gpa: std.mem.Allocator,
+     tables: []Table,
+     ring: ?linux.IoUring,
++    ring_in_flight: u32 = 0,
+     /// no io_uring: the reader threads (null: serial reads on the engine thread)
+     pool: ?*Pool = null,
+     /// no io_uring, TF_DSV41_ENGRAM_AIO=1: native AIO (in place of the pool)
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -323,6 +323,7 @@
+ pub fn startAio(r: *Rows) !void {
+     if (r.ring) |*g| g.deinit();
+     r.ring = null;
++    r.ring_in_flight = 0;
+     r.stopPool();
+     if (r.aio == null) r.aio = try Aio.init();
+ }
+@@ -519,6 +520,10 @@
+     const t = &r.tables[bp.table];
+     if (r.ring) |*g| {
+         for (bp.ext, 0..) |e, k| {
++            if (r.ring_in_flight == g.cq.cqes.len) {
++                _ = try g.submit();
++                try r.reap(1);
++            }
+             const sqe = g.read(@as(u64, bi) << 32 | k, t.fd, .{ .buffer = bp.buf[e.at..][0..@intCast(e.len)] }, e.off) catch blk: {
+                 // a full submission queue: submit what is queued, take finished reads, then the slot is free
+                 _ = try g.submit();
+@@ -527,6 +532,7 @@
+             };
+             _ = sqe;
+             bp.left += 1;
++            r.ring_in_flight += 1;
+         }
+         _ = try g.submit();
+     } else if (r.aio != null) {
+@@ -654,6 +660,7 @@
+             if (c.res < 0 or @as(u64, @intCast(c.res)) < want) b.failed = true;
+             if (!t.direct) _ = linux.fadvise(t.fd, @intCast(e.off), @intCast(e.len), linux.POSIX_FADV.DONTNEED);
+             b.left -= 1;
++            r.ring_in_flight -= 1;
+         }
+         need -|= n;
+         if (need == 0) return;
+--- a/zig/src/families/deepseek_v41/engram_rows_test.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_test.zig
+@@ -491,3 +491,34 @@
+         try r.closeChecked();
+     }
+ }
++
++
++test "engram rows: io_uring batch exceeding CQ size completes with zero CQ overflow" {
++    if (@import("builtin").os.tag != .linux) return;
++    const a = testing.allocator;
++    const io = testing.io;
++    const count: usize = 768;
++    const step: u64 = 48; // 48 * 264 = 12672 B > sector + merge_gap (8192 B): one extent per row
++    const fx: Fx = .{ .lo = 1000, .rows = count * step, .total = 1000 + count * step, .sets = undefined };
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    try writeShard(a, io, tmp.dir, fx);
++    const r = try openRows(a, io, &tmp, .uring);
++    defer r.close();
++    const g = &(r.ring orelse return);
++    try testing.expect(count > g.cq.cqes.len);
++    const q = try a.alloc(i64, count);
++    defer a.free(q);
++    for (q, 0..) |*x, i| x.* = @intCast(fx.lo + @as(u64, i) * step);
++    const out = try a.alloc(u16, count * 256);
++    defer a.free(out);
++    try r.rows(0, q, 256, out);
++    try testing.expect(r.stats.reads >= count);
++    try testing.expect(r.stats.reads > g.cq.cqes.len);
++    try testing.expectEqual(@as(u32, 0), @atomicLoad(u32, g.cq.overflow, .monotonic));
++    try testing.expectEqual(@as(u32, 0), r.ring_in_flight);
++    for (q, 0..) |x, i| for (0..256) |j| {
++        const row: u64 = @intCast(x);
++        try testing.expectEqual(r.lut[@as(usize, recordByte(row, 256 + j / 32)) << 8 | recordByte(row, j)], out[i * 256 + j]);
++    };
++}

@@ -1,0 +1,921 @@
+From 24f388d96fa8f670f6e9e70702953096d7b32342 Mon Sep 17 00:00:00 2001
+From: 74k1 <74k1@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 11:31:44 +0100
+Subject: [PATCH 3/6] 03-moe-k56-4cta-and-x3gm3-funnelshift: 4-CTA/SM r8 MoE
+ decode and 32-bit funnelshift
+
+Optimize Blackwell sm_121 routed EXL3 MoE decode (x3ld_epi) and prefill (x3gm3):
+
+- Add bit-exact 32-bit __funnelshift_r decode paths for K2=5, 6, 10, 12 in
+  experts_grouped.cuh and for K2=5, 6, 8, 12 in x3gm3.cu decode_a3 (fixing
+  SPAN > 32 widths falling back to 64-bit shifts on our 2.5/3.0/4.0/6.0 bpw
+  layers).
+- Reorder x3ld_epi grid to (N/128, mats*SK*MT, nexp) so all column blocks,
+  matrices, and splits of each active expert execute together in L2, and issue
+  discard.global.L2 on consumed Z and y scratch cache lines to avoid dirty
+  writeback to unified LPDDR5X.
+- Replace contiguous [LO, HI] switches with exact K2 bitmasks (m5_10, m6_10,
+  m8_12, 8_8) and add compact MAX_NR=8 (r8, PD=1) kernels with 16.5 KiB SMEM,
+  127-128 regs, and 0 B spills (ptxas-verified on nvcc 13.3 -arch=sm_121) for
+  4 CTAs/SM (+33% occupancy over 3 CTAs/SM) whenever decode window rows <= 8.
+- Expose TF_DSV41_X3LD_EPI_R8 (default 1) and TF_DSV41_X3LD_EPI_PD (1|2).
+---
+ .../cuda/exl3_block/experts_grouped.cuh       |  57 ++++++-
+ zig/kernels/cuda/exl3_block/x3gm3.cu          |  66 ++++++--
+ zig/kernels/cuda/exl3_block/x3ld.cu           |  33 ++--
+ zig/kernels/cuda/exl3_block/x3ld_epi.cu       | 147 ++++++++++++------
+ zig/src/core/contract/dsv41_pending_1.zig     |  30 ++++
+ zig/src/cuda/exl3_block_exl3.zig              |  63 ++++++--
+ zig/src/families/deepseek_v41/block.zig       |   6 +
+ zig/src/families/deepseek_v41/block_moe.zig   |  10 +-
+ .../deepseek_v41/catalog_geometry.zig         |   1 +
+ .../families/deepseek_v41/gate_forward.zig    |   9 +-
+ .../deepseek_v41/kernels_replay_experts.zig   |  20 ++-
+ zig/src/families/deepseek_v41/serve_knobs.zig |  10 ++
+ .../deepseek_v41/serve_knobs_apply.zig        |   6 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   2 +
+ 14 files changed, 365 insertions(+), 95 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/experts_grouped.cuh b/zig/kernels/cuda/exl3_block/experts_grouped.cuh
+index 00ff2fbe..6208c285 100644
+--- a/zig/kernels/cuda/exl3_block/experts_grouped.cuh
++++ b/zig/kernels/cuda/exl3_block/experts_grouped.cuh
+@@ -87,7 +87,35 @@ template <int CB, int K2>
+ __device__ __forceinline__ void decode_tile(const uint32_t (&w)[Fmt<K2>::LW], const LaneMap<K2>& m, int lane,
+                                             uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+     uint32_t st[8];
+-    if constexpr (K2 == 8) {
++    if constexpr (K2 == 5) {
++        // 2.5 bpw: last_end is a multiple of 4 (max sh = 28, 64 - sh >= 36 >= 34); pure 32-bit funnelshift.
++        const uint32_t whi = __shfl_sync(0xffffffffu, w[0], m.hi[0]);
++        const uint32_t wlo = __shfl_sync(0xffffffffu, w[0], m.lo[0]);
++        const uint32_t lo32 = __funnelshift_r(whi, wlo, m.sh[0]);
++        const uint32_t hi32 = wlo >> m.sh[0];
++        st[0] = __funnelshift_r(lo32, hi32, 18) & 0xffffu;
++        st[1] = (lo32 >> 15) & 0xffffu;
++        st[2] = (lo32 >> 13) & 0xffffu;
++        st[3] = (lo32 >> 10) & 0xffffu;
++        st[4] = __byte_perm(lo32, 0u, 0x4421);
++        st[5] = (lo32 >> 5) & 0xffffu;
++        st[6] = (lo32 >> 3) & 0xffffu;
++        st[7] = lo32 & 0xffffu;
++    } else if constexpr (K2 == 6) {
++        // 3.0 bpw: last_end is a multiple of 8 (max sh = 24, 64 - sh >= 40 >= 37); pure 32-bit funnelshift.
++        const uint32_t whi = __shfl_sync(0xffffffffu, w[0], m.hi[0]);
++        const uint32_t wlo = __shfl_sync(0xffffffffu, w[0], m.lo[0]);
++        const uint32_t lo32 = __funnelshift_r(whi, wlo, m.sh[0]);
++        const uint32_t top = __funnelshift_r(lo32, wlo >> m.sh[0], 18);
++        st[0] = (top >> 3) & 0xffffu;
++        st[1] = top & 0xffffu;
++        st[2] = (lo32 >> 15) & 0xffffu;
++        st[3] = (lo32 >> 12) & 0xffffu;
++        st[4] = (lo32 >> 9) & 0xffffu;
++        st[5] = (lo32 >> 6) & 0xffffu;
++        st[6] = (lo32 >> 3) & 0xffffu;
++        st[7] = lo32 & 0xffffu;
++    } else if constexpr (K2 == 8) {
+         // 4 bits: lane L's windows are exactly words L-1 and L (as the 4-bit EXL3 decode)
+         const uint32_t p = __shfl_sync(0xffffffffu, w[0], (lane + 31) & 31);
+         const uint32_t s = __funnelshift_r(w[0], p, 20);
+@@ -96,9 +124,34 @@ __device__ __forceinline__ void decode_tile(const uint32_t (&w)[Fmt<K2>::LW], co
+         st[2] = s & 0xffffu;
+         st[3] = w[0] >> 16;
+         st[4] = (w[0] >> 12) & 0xffffu;
+-        st[5] = (w[0] >> 8) & 0xffffu;
++        st[5] = __byte_perm(w[0], 0u, 0x4421);
+         st[6] = (w[0] >> 4) & 0xffffu;
+         st[7] = w[0] & 0xffffu;
++    } else if constexpr (K2 == 10) {
++        // 5.0 bpw: GV=4, SPAN=31 <= 32; single 32-bit funnelshift per group.
++#pragma unroll
++        for (int g = 0; g < 2; ++g) {
++            const uint32_t whi = fetch<Fmt<K2>::LW>(w, m.hi[g]);
++            const uint32_t wlo = fetch<Fmt<K2>::LW>(w, m.lo[g]);
++            const uint32_t mm = __funnelshift_r(whi, wlo, m.sh[g]);
++            st[g * 4 + 0] = (mm >> 15) & 0xffffu;
++            st[g * 4 + 1] = (mm >> 10) & 0xffffu;
++            st[g * 4 + 2] = (mm >> 5) & 0xffffu;
++            st[g * 4 + 3] = mm & 0xffffu;
++        }
++    } else if constexpr (K2 == 12) {
++        // 6.0 bpw: GV=4, last_end multiple of 8 (max sh = 24, 64 - sh >= 40 >= 34); pure 32-bit funnelshift.
++#pragma unroll
++        for (int g = 0; g < 2; ++g) {
++            const uint32_t whi = fetch<Fmt<K2>::LW>(w, m.hi[g]);
++            const uint32_t wlo = fetch<Fmt<K2>::LW>(w, m.lo[g]);
++            const uint32_t lo32 = __funnelshift_r(whi, wlo, m.sh[g]);
++            const uint32_t hi32 = wlo >> m.sh[g];
++            st[g * 4 + 0] = __funnelshift_r(lo32, hi32, 18) & 0xffffu;
++            st[g * 4 + 1] = (lo32 >> 12) & 0xffffu;
++            st[g * 4 + 2] = (lo32 >> 6) & 0xffffu;
++            st[g * 4 + 3] = lo32 & 0xffffu;
++        }
+     } else {
+         constexpr int GV = Fmt<K2>::GV, NG = Fmt<K2>::NG;
+ #pragma unroll
+diff --git a/zig/kernels/cuda/exl3_block/x3gm3.cu b/zig/kernels/cuda/exl3_block/x3gm3.cu
+index b977237f..5af4a8c0 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm3.cu
++++ b/zig/kernels/cuda/exl3_block/x3gm3.cu
+@@ -22,22 +22,68 @@ __device__ __forceinline__ void windows32(uint32_t mm, uint32_t (&st)[8]) {
+     }
+ }
+ 
+-// decode_a's A fragment (same states), read from 32 bits when a run's highest window ends within them
++// decode_a's A fragment (same states), using 32-bit funnelshift for all hot widths (including SPAN > 32: K2=5,6,8,12)
+ template <int K2>
+ __device__ __forceinline__ void decode_a3(const uint32_t* tile, const LaneMap<K2>& m, uint32_t (&a)[4]) {
+     constexpr int GV = Fmt<K2>::GV, NG = Fmt<K2>::NG, SPAN = Fmt<K2>::off(0) + 16;
+     uint32_t st[8];
++    if constexpr (K2 == 5) {
++        const uint32_t whi = tile[m.hi[0]], wlo = tile[m.lo[0]];
++        const uint32_t lo32 = __funnelshift_r(whi, wlo, m.sh[0]);
++        st[0] = __funnelshift_r(lo32, wlo >> m.sh[0], 18) & 0xffffu;
++        st[1] = (lo32 >> 15) & 0xffffu;
++        st[2] = (lo32 >> 13) & 0xffffu;
++        st[3] = (lo32 >> 10) & 0xffffu;
++        st[4] = __byte_perm(lo32, 0u, 0x4421);
++        st[5] = (lo32 >> 5) & 0xffffu;
++        st[6] = (lo32 >> 3) & 0xffffu;
++        st[7] = lo32 & 0xffffu;
++    } else if constexpr (K2 == 6) {
++        const uint32_t whi = tile[m.hi[0]], wlo = tile[m.lo[0]];
++        const uint32_t lo32 = __funnelshift_r(whi, wlo, m.sh[0]);
++        const uint32_t top = __funnelshift_r(lo32, wlo >> m.sh[0], 18);
++        st[0] = (top >> 3) & 0xffffu;
++        st[1] = top & 0xffffu;
++        st[2] = (lo32 >> 15) & 0xffffu;
++        st[3] = (lo32 >> 12) & 0xffffu;
++        st[4] = (lo32 >> 9) & 0xffffu;
++        st[5] = (lo32 >> 6) & 0xffffu;
++        st[6] = (lo32 >> 3) & 0xffffu;
++        st[7] = lo32 & 0xffffu;
++    } else if constexpr (K2 == 8) {
++        const uint32_t whi = tile[m.hi[0]], wlo = tile[m.lo[0]];
++        const uint32_t s = __funnelshift_r(whi, wlo, 20);
++        st[0] = (s >> 8) & 0xffffu;
++        st[1] = (s >> 4) & 0xffffu;
++        st[2] = s & 0xffffu;
++        st[3] = whi >> 16;
++        st[4] = (whi >> 12) & 0xffffu;
++        st[5] = __byte_perm(whi, 0u, 0x4421);
++        st[6] = (whi >> 4) & 0xffffu;
++        st[7] = whi & 0xffffu;
++    } else if constexpr (K2 == 12) {
+ #pragma unroll
+-    for (int g = 0; g < NG; ++g) {
+-        const uint32_t whi = tile[m.hi[g]], wlo = tile[m.lo[g]];
+-        if constexpr (SPAN <= 32) {
+-            const uint32_t mm = __funnelshift_r(whi, wlo, m.sh[g]);   // low 32 bits of (wlo:whi) >> sh, sh 0..31
+-            if (g == 0) windows32<K2, 0, 0>(mm, st);
+-            else if (g == 1) windows32<K2, 1, 0>(mm, st);
+-        } else {
+-            const uint64_t mm = ((((uint64_t)wlo) << 32) | whi) >> m.sh[g];
++        for (int g = 0; g < 2; ++g) {
++            const uint32_t whi = tile[m.hi[g]], wlo = tile[m.lo[g]];
++            const uint32_t lo32 = __funnelshift_r(whi, wlo, m.sh[g]);
++            st[g * 4 + 0] = __funnelshift_r(lo32, wlo >> m.sh[g], 18) & 0xffffu;
++            st[g * 4 + 1] = (lo32 >> 12) & 0xffffu;
++            st[g * 4 + 2] = (lo32 >> 6) & 0xffffu;
++            st[g * 4 + 3] = lo32 & 0xffffu;
++        }
++    } else {
++#pragma unroll
++        for (int g = 0; g < NG; ++g) {
++            const uint32_t whi = tile[m.hi[g]], wlo = tile[m.lo[g]];
++            if constexpr (SPAN <= 32) {
++                const uint32_t mm = __funnelshift_r(whi, wlo, m.sh[g]);   // low 32 bits of (wlo:whi) >> sh, sh 0..31
++                if (g == 0) windows32<K2, 0, 0>(mm, st);
++                else if (g == 1) windows32<K2, 1, 0>(mm, st);
++            } else {
++                const uint64_t mm = ((((uint64_t)wlo) << 32) | whi) >> m.sh[g];
+ #pragma unroll
+-            for (int j = 0; j < GV; ++j) st[g * GV + j] = (uint32_t)(mm >> Fmt<K2>::off(j)) & 0xffffu;
++                for (int j = 0; j < GV; ++j) st[g * GV + j] = (uint32_t)(mm >> Fmt<K2>::off(j)) & 0xffffu;
++            }
+         }
+     }
+     a[0] = cb_pair<MUL1>(st[0], st[1]);
+diff --git a/zig/kernels/cuda/exl3_block/x3ld.cu b/zig/kernels/cuda/exl3_block/x3ld.cu
+index 973699cb..075a2a21 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld.cu
+@@ -41,10 +41,11 @@ struct Step {
+ };
+ 
+ // One warp's k tiles [kt0, kt0 + nkt) into acc (warp_tiles' arithmetic, loads PD ahead); all CTA threads call it.
+-template <int CB, int K2, int NT, int PD, int PROBE>
++template <int CB, int K2, int NT, int PD, int PROBE, int MAX_NR = 16>
+ __device__ __forceinline__ void ld_tiles(const uint32_t* __restrict__ T, int NTILES, int kt0, int nkt, int nt0,
+                                          const half* __restrict__ X, int K, const int* rows_sh, uint32_t* stage,
+                                          int lane, float (&acc)[NT][2][4]) {
++    static_assert(MAX_NR == 8 || MAX_NR == 16, "MAX_NR 8 or 16");
+     using S = Step<K2, NT>;
+     const int g = lane >> 2, t = lane & 3;
+     const size_t kstride = (size_t)NTILES * S::TW;
+@@ -63,16 +64,23 @@ __device__ __forceinline__ void ld_tiles(const uint32_t* __restrict__ T, int NTI
+     for (int d = 0; d < PD; ++d) issue_w(d, d);                 // PD <= nkt (host)
+ 
+     __syncthreads();                                             // rows_sh
+-    const int r0 = rows_sh[g], r1 = rows_sh[g + 8];
++    const int r0 = rows_sh[g];
++    const int r1 = MAX_NR > 8 ? rows_sh[g + 8] : -1;
+     const half* x0 = X + (size_t)(r0 < 0 ? 0 : r0) * K + 2 * t;
+-    const half* x1 = X + (size_t)(r1 < 0 ? 0 : r1) * K + 2 * t;
+-    uint32_t a_ring[PD][4];
++    const half* x1 = MAX_NR > 8 ? (X + (size_t)(r1 < 0 ? 0 : r1) * K + 2 * t) : nullptr;
++    constexpr int AN = MAX_NR > 8 ? 4 : 2;
++    uint32_t a_ring[PD][AN];
+     auto issue_a = [&](int d, int s) {
+         const int k = (kt0 + s) * 16;
+-        a_ring[d][0] = ldg_pair(x0 + k, r0 >= 0);
+-        a_ring[d][1] = ldg_pair(x1 + k, r1 >= 0);
+-        a_ring[d][2] = ldg_pair(x0 + k + 8, r0 >= 0);
+-        a_ring[d][3] = ldg_pair(x1 + k + 8, r1 >= 0);
++        if constexpr (MAX_NR > 8) {
++            a_ring[d][0] = ldg_pair(x0 + k, r0 >= 0);
++            a_ring[d][1] = ldg_pair(x1 + k, r1 >= 0);
++            a_ring[d][2] = ldg_pair(x0 + k + 8, r0 >= 0);
++            a_ring[d][3] = ldg_pair(x1 + k + 8, r1 >= 0);
++        } else {
++            a_ring[d][0] = ldg_pair(x0 + k, r0 >= 0);
++            a_ring[d][1] = ldg_pair(x0 + k + 8, r0 >= 0);
++        }
+     };
+ #pragma unroll
+     for (int d = 0; d < PD; ++d) issue_a(d, d);
+@@ -98,8 +106,15 @@ __device__ __forceinline__ void ld_tiles(const uint32_t* __restrict__ T, int NTI
+                 for (int l = 0; l < S::LW; ++l)
+                     w[i][l] = (S::TW % 32 == 0 || l * 32 + lane < S::TW) ? stage[i * S::TW + l * 32 + lane] : 0u;
+             uint32_t a[4];
++            if constexpr (MAX_NR > 8) {
+ #pragma unroll
+-            for (int j = 0; j < 4; ++j) a[j] = a_ring[d][j];
++                for (int j = 0; j < 4; ++j) a[j] = a_ring[d][j];
++            } else {
++                a[0] = a_ring[d][0];
++                a[1] = 0u;
++                a[2] = a_ring[d][1];
++                a[3] = 0u;
++            }
+             if (more) issue_a(d, s + PD);
+ #pragma unroll
+             for (int i = 0; i < NT; ++i) {
+diff --git a/zig/kernels/cuda/exl3_block/x3ld_epi.cu b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+index 3c5da623..3159b110 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld_epi.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+@@ -14,6 +14,14 @@ using tf_exl3_experts::fwht128;
+ using tf_exl3_experts::HAD_SCALE;
+ using tf_exl3_experts::store_out;
+ 
++__device__ __forceinline__ void discard_l2_128(const void* p) {
++#if __CUDA_ARCH__ >= 800
++    asm volatile("discard.global.L2 [%0], 128;" :: "l"(p) : "memory");
++#else
++    (void)p;
++#endif
++}
++
+ // The epilogue operands (one struct by value; the unused ones 0).
+ struct Epi {
+     const int* pick;      // int32 [rows, slots]
+@@ -30,7 +38,7 @@ struct Epi {
+     int act_mode;
+ };
+ 
+-// gateup_epilogue_kernel's body for program (p, blk) on one warp (Z read through L2: other CTAs wrote it).
++// gateup_epilogue_kernel's body for program (p, blk) on one warp (Z read through L2, then discarded to avoid DRAM WB).
+ __device__ __forceinline__ void gateup_block(const float* __restrict__ Z, int e, const half* __restrict__ svh_g,
+                                              const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+                                              half* __restrict__ xd, int p, int blk, int lane, int P, int N, int SK,
+@@ -47,6 +55,13 @@ __device__ __forceinline__ void gateup_block(const float* __restrict__ Z, int e,
+         gv[j] = sg;
+         uv[j] = su;
+     }
++    __syncwarp();
++    if (lane < 4) {
++        for (int s = 0; s < SK; ++s) {
++            discard_l2_128(Z + ((size_t)(0 * SK + s) * P + p) * N + blk * 128 + lane * 32);
++            discard_l2_128(Z + ((size_t)(1 * SK + s) * P + p) * N + blk * 128 + lane * 32);
++        }
++    }
+     fwht128(gv, lane);
+     fwht128(uv, lane);
+     float v[4];
+@@ -72,7 +87,8 @@ __device__ __forceinline__ void gateup_block(const float* __restrict__ Z, int e,
+ }
+ 
+ // MODE 0: gate/up + gateup_epilogue; 1: down + down_combine (OutT the combine's output).
+-template <int CB, int NT, int PD, int LO, int HI, int MODE, typename OutT>
++// Grid order: (N/128, mats * SK * MT, nexp) so all blocks/mats/splits of one expert execute together for L2 locality.
++template <int CB, int NT, int PD, uint32_t MASK, int MODE, typename OutT, int MAX_NR = 16>
+ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half* __restrict__ X1,
+                                          const int64_t* __restrict__ TP0, const int64_t* __restrict__ TP1,
+                                          const int* __restrict__ K2_0, const int* __restrict__ K2_1,
+@@ -80,25 +96,26 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                                          const int* __restrict__ members, float* __restrict__ Z, int K, int N, int P,
+                                          int SK, int maxm, int slots, const Epi& a) {
+     static_assert(NT == 8, "a CTA's columns are one 128-column Hadamard block");
+-    // ---- ld_kernel<CB, NT, PD, LO, HI, 0>, verbatim but for the Z store in MODE 1 ----
+-    const int u = blockIdx.x;
+-    const int MT = (maxm + 15) / 16;
+-    const int mtile = blockIdx.z % MT;
+-    const int split = (blockIdx.z / MT) % SK;
+-    const int mat = blockIdx.z / MT / SK;
++    static_assert(MAX_NR == 8 || MAX_NR == 16, "MAX_NR 8 or 16");
++    const int nb = blockIdx.x;
++    const int u = blockIdx.z;
++    const int MT = (maxm + MAX_NR - 1) / MAX_NR;
++    const int mtile = blockIdx.y % MT;
++    const int split = (blockIdx.y / MT) % SK;
++    const int mat = blockIdx.y / MT / SK;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+ 
+     const int cnt = __ldcg(ucount);
+     const int e = __ldcg(uids + u);
+-    const int m = mtile * 16 + threadIdx.x;
+-    const int code = threadIdx.x < 16 && m < maxm ? __ldcg(members + u * maxm + m) : -1;
+-    const int first = __ldcg(members + u * maxm + mtile * 16);
++    const int m = mtile * MAX_NR + threadIdx.x;
++    const int code = threadIdx.x < MAX_NR && m < maxm ? __ldcg(members + u * maxm + m) : -1;
++    const int first = __ldcg(members + u * maxm + mtile * MAX_NR);
+     if (u >= cnt || first < 0) return;
+ 
+-    __shared__ int rows_sh[16];
+-    __shared__ int last_sh[16];
+-    __shared__ __align__(16) float red[W][16][NT * 16];
+-    if (threadIdx.x < 16) rows_sh[threadIdx.x] = code >= 0 ? (code >> 5) * slots + (code & 31) : -1;
++    __shared__ int rows_sh[MAX_NR];
++    __shared__ int last_sh[MAX_NR];
++    __shared__ __align__(16) float red[W][MAX_NR][NT * 16];
++    if (threadIdx.x < MAX_NR) rows_sh[threadIdx.x] = code >= 0 ? (code >> 5) * slots + (code & 31) : -1;
+ 
+     const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? TP1[e] : TP0[e]);
+     const int k2 = mat ? K2_1[e] : K2_0[e];
+@@ -106,7 +123,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+     const int KT = K >> 4, NTILES = N >> 4;
+     const int per_split = KT / SK, per_warp = per_split / W;
+     const int kt0 = split * per_split + warp * per_warp;
+-    const int nt0 = blockIdx.y * NT;
++    const int nt0 = nb * NT;
+     uint32_t* stage = reinterpret_cast<uint32_t*>(&red[warp][0][0]);
+ 
+     float acc[NT][2][4];
+@@ -118,12 +135,12 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+             for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.f;
+ 
+     switch (k2) {
+-#define DSV41_X3LD_EPI_CASE(K2_)                                                                                  \
+-    case K2_:                                                                                                    \
+-        if constexpr (K2_ >= LO && K2_ <= HI)                                                                    \
+-            ld_tiles<CB, K2_, NT, PD, 0>(T, NTILES, kt0, per_warp, nt0, X, K, rows_sh, stage, lane, acc);       \
+-        else                                                                                                     \
+-            __trap();                                                                                            \
++#define DSV41_X3LD_EPI_CASE(K2_)                                                                                           \
++    case K2_:                                                                                                              \
++        if constexpr ((MASK & (1u << K2_)) != 0u)                                                                          \
++            ld_tiles<CB, K2_, NT, PD, 0, MAX_NR>(T, NTILES, kt0, per_warp, nt0, X, K, rows_sh, stage, lane, acc);          \
++        else                                                                                                               \
++            __trap();                                                                                                      \
+         break;
+         DSV41_X3LD_EPI_CASE(2)
+         DSV41_X3LD_EPI_CASE(3)
+@@ -153,14 +170,16 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+             const int col = i * 16 + h * 8 + 2 * t;
+             red[warp][g][col] = acc[i][h][0];
+             red[warp][g][col + 1] = acc[i][h][1];
+-            red[warp][g + 8][col] = acc[i][h][2];
+-            red[warp][g + 8][col + 1] = acc[i][h][3];
++            if constexpr (MAX_NR > 8) {
++                red[warp][g + 8][col] = acc[i][h][2];
++                red[warp][g + 8][col + 1] = acc[i][h][3];
++            }
+         }
+     __syncthreads();
+ 
+     if constexpr (MODE == 0) {
+         // ---- Z as ld_kernel stores it ----
+-        for (int idx = threadIdx.x; idx < 16 * NT * 16; idx += W * 32) {
++        for (int idx = threadIdx.x; idx < MAX_NR * NT * 16; idx += W * 32) {
+             const int row = idx / (NT * 16), col = idx % (NT * 16);
+             const int r = rows_sh[row];
+             if (r < 0) continue;
+@@ -173,8 +192,8 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+         __threadfence();
+         __syncthreads();
+         if (threadIdx.x == 0) {
+-            int* tk = a.ticket + ((size_t)u * MT + mtile) * gridDim.y + blockIdx.y;
+-            const int arrivals = gridDim.z / MT;                     // mats x SK
++            int* tk = a.ticket + ((size_t)u * MT + mtile) * gridDim.x + nb;
++            const int arrivals = gridDim.y / MT;                     // mats x SK
+             const int last = atomicAdd(tk, 1) == arrivals - 1;
+             if (last) *tk = 0;                                       // every arrival is in: back to zero
+             last_sh[0] = last;
+@@ -182,17 +201,17 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+         __syncthreads();
+         if (!last_sh[0]) return;
+         __threadfence();
+-        for (int row = warp; row < 16; row += W) {
++        for (int row = warp; row < MAX_NR; row += W) {
+             const int p = rows_sh[row];
+             if (p < 0) continue;
+             const int ep = a.pick[p];
+             if (ep < 0 || ep >= a.E) continue;                       // gateup_epilogue_kernel's exit
+-            gateup_block(Z, ep, a.sv0, a.sv1, a.sd, a.xd, p, blockIdx.y, lane, P, N, SK, a.limit, a.act_mode);
++            gateup_block(Z, ep, a.sv0, a.sv1, a.sd, a.xd, p, nb, lane, P, N, SK, a.limit, a.act_mode);
+         }
+     } else {
+         // ---- down_combine's per-slot part from the complete Z in shared memory (SK 1) ----
+-        const int n = blockIdx.y * 128 + 4 * lane;
+-        for (int row = warp; row < 16; row += W) {
++        const int n = nb * 128 + 4 * lane;
++        for (int row = warp; row < MAX_NR; row += W) {
+             const int p = rows_sh[row];
+             if (p < 0) continue;
+             const int ep = a.pick[p];
+@@ -215,7 +234,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+         // ---- a ticket per (row, block): the arrival of the row's last live slot combines it ----
+         __threadfence();
+         __syncthreads();
+-        if (threadIdx.x < 16) {
++        if (threadIdx.x < MAX_NR) {
+             int last = 0;
+             const int p = rows_sh[threadIdx.x];
+             if (p >= 0 && a.pick[p] >= 0 && a.pick[p] < a.E) {
+@@ -225,7 +244,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                     const int eq = a.pick[r * slots + q];
+                     live += eq >= 0 && eq < a.E;
+                 }
+-                int* tk = a.ticket + (size_t)r * gridDim.y + blockIdx.y;
++                int* tk = a.ticket + (size_t)r * gridDim.x + nb;
+                 last = atomicAdd(tk, 1) == live - 1;
+                 if (last) *tk = 0;
+             }
+@@ -234,8 +253,8 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+         __syncthreads();
+         bool fenced = false;
+         OutT* out = reinterpret_cast<OutT*>(a.out);
+-        const int d = blockIdx.y * 128 + threadIdx.x;                // a column a thread
+-        for (int i = 0; i < 16; ++i) {
++        const int d = nb * 128 + threadIdx.x;                        // a column a thread (each warp = one 128B line)
++        for (int i = 0; i < MAX_NR; ++i) {
+             if (!last_sh[i]) continue;                               // CTA-uniform
+             if (!fenced) {
+                 __threadfence();
+@@ -246,31 +265,57 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+             for (int q = 0; q < slots; ++q)
+                 acc1 = fmaf(a.wts[r * slots + q], __ldcg(a.y + ((size_t)r * slots + q) * N + d), acc1);
+             store_out(out + (size_t)r * N + d, acc1);
++            __syncwarp();
++            if (lane == 0) {
++                for (int q = 0; q < slots; ++q)
++                    discard_l2_128(a.y + ((size_t)r * slots + q) * N + nb * 128 + warp * 32);
++            }
+         }
+     }
+ }
+ 
++constexpr uint32_t MASK_5_10 = (1u << 5) | (1u << 10);
++constexpr uint32_t MASK_6_10 = (1u << 6) | (1u << 10);
++constexpr uint32_t MASK_8_12 = (1u << 8) | (1u << 12);
++constexpr uint32_t MASK_8 = (1u << 8);
++constexpr uint32_t MASK_2_10 = 0x7FCu;
++constexpr uint32_t MASK_2_12 = 0x1FFCu;
++
+ }  // namespace dsv41_x3ld_epi
+ 
+-// Instances the binding names (extern "C"): NT 8, PD 1 / 2, x3ld's (lo, hi) ranges; gate/up, down fp32 / bf16 out.
++// Instances the binding names (extern "C"): NT 8, PD 1 / 2; 16-row (3 CTAs/SM) and compact r8 8-row (4 CTAs/SM).
+ #define DSV41_X3LD_EPI_ARGS                                                                                        \
+     const half *X0, const half *X1, const int64_t *TP0, const int64_t *TP1, const int *K2_0, const int *K2_1,     \
+         const int *uids, const int *ucount, const int *members, float *Z, int K, int N, int P, int SK, int maxm,  \
+         int slots, const dsv41_x3ld_epi::Epi a
+ #define DSV41_X3LD_EPI_PASS X0, X1, TP0, TP1, K2_0, K2_1, uids, ucount, members, Z, K, N, P, SK, maxm, slots, a
+-#define DSV41_X3LD_EPI_INST(PD, LO, HI)                                                                             \
+-    extern "C" __global__ void __launch_bounds__(128, 3) dsv41_x3ld_epi_gu_##PD##_##LO##_##HI(DSV41_X3LD_EPI_ARGS) { \
+-        dsv41_x3ld_epi::epi_body<2, 8, PD, LO, HI, 0, float>(DSV41_X3LD_EPI_PASS);                               \
+-    }                                                                                                              \
+-    extern "C" __global__ void __launch_bounds__(128, 3) dsv41_x3ld_epi_dn_##PD##_##LO##_##HI(DSV41_X3LD_EPI_ARGS) { \
+-        dsv41_x3ld_epi::epi_body<2, 8, PD, LO, HI, 1, float>(DSV41_X3LD_EPI_PASS);                               \
+-    }                                                                                                              \
+-    extern "C" __global__ void __launch_bounds__(128, 3) dsv41_x3ld_epi_dnb_##PD##_##LO##_##HI(DSV41_X3LD_EPI_ARGS) { \
+-        dsv41_x3ld_epi::epi_body<2, 8, PD, LO, HI, 1, __nv_bfloat16>(DSV41_X3LD_EPI_PASS);                       \
++#define DSV41_X3LD_EPI_INST(PD, TAG, MASK, NR, MINB)                                                                    \
++    extern "C" __global__ void __launch_bounds__(128, MINB) dsv41_x3ld_epi_gu_##PD##_##TAG(DSV41_X3LD_EPI_ARGS) {       \
++        dsv41_x3ld_epi::epi_body<2, 8, PD, MASK, 0, float, NR>(DSV41_X3LD_EPI_PASS);                                    \
++    }                                                                                                                   \
++    extern "C" __global__ void __launch_bounds__(128, MINB) dsv41_x3ld_epi_dn_##PD##_##TAG(DSV41_X3LD_EPI_ARGS) {       \
++        dsv41_x3ld_epi::epi_body<2, 8, PD, MASK, 1, float, NR>(DSV41_X3LD_EPI_PASS);                                    \
++    }                                                                                                                   \
++    extern "C" __global__ void __launch_bounds__(128, MINB) dsv41_x3ld_epi_dnb_##PD##_##TAG(DSV41_X3LD_EPI_ARGS) {      \
++        dsv41_x3ld_epi::epi_body<2, 8, PD, MASK, 1, __nv_bfloat16, NR>(DSV41_X3LD_EPI_PASS);                            \
+     }
+-DSV41_X3LD_EPI_INST(1, 8, 8)
+-DSV41_X3LD_EPI_INST(1, 2, 10)
+-DSV41_X3LD_EPI_INST(1, 2, 12)
+-DSV41_X3LD_EPI_INST(2, 8, 8)
+-DSV41_X3LD_EPI_INST(2, 2, 10)
+-DSV41_X3LD_EPI_INST(2, 2, 12)
++
++// 16-row (general + exact 2-width pair masks)
++DSV41_X3LD_EPI_INST(1, m5_10, dsv41_x3ld_epi::MASK_5_10, 16, 3)
++DSV41_X3LD_EPI_INST(1, m6_10, dsv41_x3ld_epi::MASK_6_10, 16, 3)
++DSV41_X3LD_EPI_INST(1, m8_12, dsv41_x3ld_epi::MASK_8_12, 16, 3)
++DSV41_X3LD_EPI_INST(1, 8_8,   dsv41_x3ld_epi::MASK_8,    16, 3)
++DSV41_X3LD_EPI_INST(1, 2_10,  dsv41_x3ld_epi::MASK_2_10, 16, 3)
++DSV41_X3LD_EPI_INST(1, 2_12,  dsv41_x3ld_epi::MASK_2_12, 16, 3)
++DSV41_X3LD_EPI_INST(2, m5_10, dsv41_x3ld_epi::MASK_5_10, 16, 3)
++DSV41_X3LD_EPI_INST(2, m6_10, dsv41_x3ld_epi::MASK_6_10, 16, 3)
++DSV41_X3LD_EPI_INST(2, m8_12, dsv41_x3ld_epi::MASK_8_12, 16, 3)
++DSV41_X3LD_EPI_INST(2, 8_8,   dsv41_x3ld_epi::MASK_8,    16, 3)
++DSV41_X3LD_EPI_INST(2, 2_10,  dsv41_x3ld_epi::MASK_2_10, 16, 3)
++DSV41_X3LD_EPI_INST(2, 2_12,  dsv41_x3ld_epi::MASK_2_12, 16, 3)
++
++// Compact 8-row (r8: maxm <= 8, PD=1 only -> 0 spills, 127-128 regs, 16.5 KiB SMEM, 4 CTAs/SM on sm_121)
++DSV41_X3LD_EPI_INST(1, r8_m5_10, dsv41_x3ld_epi::MASK_5_10, 8, 4)
++DSV41_X3LD_EPI_INST(1, r8_m6_10, dsv41_x3ld_epi::MASK_6_10, 8, 4)
++DSV41_X3LD_EPI_INST(1, r8_m8_12, dsv41_x3ld_epi::MASK_8_12, 8, 4)
++DSV41_X3LD_EPI_INST(1, r8_8_8,   dsv41_x3ld_epi::MASK_8,    8, 4)
+diff --git a/zig/src/core/contract/dsv41_pending_1.zig b/zig/src/core/contract/dsv41_pending_1.zig
+index 2eb1ffc5..74abd04b 100644
+--- a/zig/src/core/contract/dsv41_pending_1.zig
++++ b/zig/src/core/contract/dsv41_pending_1.zig
+@@ -40,6 +40,36 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dnb_2_8_8", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dnb_2_8_8", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 138, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dnb_2_2_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dnb_2_2_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 168, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dnb_2_2_12", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dnb_2_2_12", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 168, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_gu_1_m5_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_gu_1_m5_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32848, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_gu_1_m6_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_gu_1_m6_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32848, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_gu_1_m8_12", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_gu_1_m8_12", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32848, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_gu_2_m5_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_gu_2_m5_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32848, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_gu_2_m6_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_gu_2_m6_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32848, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_gu_2_m8_12", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_gu_2_m8_12", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32848, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_gu_1_r8_8_8", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_gu_1_r8_8_8", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 16432, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_gu_1_r8_m5_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_gu_1_r8_m5_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 16432, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_gu_1_r8_m6_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_gu_1_r8_m6_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 16432, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_gu_1_r8_m8_12", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_gu_1_r8_m8_12", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 16432, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dn_1_m5_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dn_1_m5_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dn_1_m6_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dn_1_m6_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dn_1_m8_12", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dn_1_m8_12", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dn_2_m5_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dn_2_m5_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dn_2_m6_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dn_2_m6_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dn_2_m8_12", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dn_2_m8_12", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dn_1_r8_8_8", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dn_1_r8_8_8", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 124, .static = 16448, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dn_1_r8_m5_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dn_1_r8_m5_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 16448, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dn_1_r8_m6_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dn_1_r8_m6_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 16448, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dn_1_r8_m8_12", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dn_1_r8_m8_12", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 16448, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dnb_1_m5_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dnb_1_m5_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dnb_1_m6_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dnb_1_m6_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dnb_1_m8_12", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dnb_1_m8_12", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dnb_2_m5_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dnb_2_m5_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dnb_2_m6_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dnb_2_m6_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dnb_2_m8_12", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dnb_2_m8_12", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 32896, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dnb_1_r8_8_8", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dnb_1_r8_8_8", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 124, .static = 16448, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dnb_1_r8_m5_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dnb_1_r8_m5_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 16448, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dnb_1_r8_m6_10", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dnb_1_r8_m6_10", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 16448, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_x3ld_epi dsv41_x3ld_epi_dnb_1_r8_m8_12", .image = "dsv41_x3ld_epi", .symbol = "dsv41_x3ld_epi_dnb_1_r8_m8_12", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 128, .static = 16448, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_exl3_experts _ZN8tf_exl3x14grouped_kernelILi2ELi8ELi4ELi1ELi8ELi8EEEvPK6__halfS3_PKlS5_PKiS7_S7_S7_S7_Pfiiiiii", .image = "dsv41_exl3_experts", .symbol = "_ZN8tf_exl3x14grouped_kernelILi2ELi8ELi4ELi1ELi8ELi8EEEvPK6__halfS3_PKlS5_PKiS7_S7_S7_S7_Pfiiiiii", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 114, .static = 32832, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_exl3_experts _ZN8tf_exl3x14grouped_kernelILi2ELi8ELi4ELi1ELi2ELi10EEEvPK6__halfS3_PKlS5_PKiS7_S7_S7_S7_Pfiiiiii", .image = "dsv41_exl3_experts", .symbol = "_ZN8tf_exl3x14grouped_kernelILi2ELi8ELi4ELi1ELi2ELi10EEEvPK6__halfS3_PKlS5_PKiS7_S7_S7_S7_Pfiiiiii", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 167, .static = 32832, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_exl3_experts _ZN8tf_exl3x14grouped_kernelILi2ELi8ELi4ELi1ELi2ELi16EEEvPK6__halfS3_PKlS5_PKiS7_S7_S7_S7_Pfiiiiii", .image = "dsv41_exl3_experts", .symbol = "_ZN8tf_exl3x14grouped_kernelILi2ELi8ELi4ELi1ELi2ELi16EEEvPK6__halfS3_PKlS5_PKiS7_S7_S7_S7_Pfiiiiii", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 168, .static = 32832, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index d2bf09f6..d6895bd5 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -47,6 +47,30 @@ pub fn ldSymbol(comptime nt: u32, comptime pd: u32, comptime lo: u32, comptime h
+ /// TF_DSV41_X3LD_EPI (x3ld_epi.cu): x3ld (nt 8) with the gate/up (`gu`) or down_combine (`dn` fp32, `dnb` bf16) tail.
+ pub const EpiKind = enum { gu, dn, dnb };
+ pub const epi_pds = [_]u32{ 1, 2 };
++/// Exact 2-width masks first (0-spill 4-CTA/SM r8 + lean 16-row), then general fallback ranges.
++pub const epi_tags = [_][]const u8{ "m5_10", "m6_10", "m8_12", "8_8", "2_10", "2_12" };
++pub const epi_r8_count: usize = 4; // first 4 tags (m5_10, m6_10, m8_12, 8_8) have compact 8-row PD=1 4-CTA/SM kernels
++
++pub fn epiMaskIndex(mask: u32, lo: u32, hi: u32) ?usize {
++    if (mask != 0) {
++        if ((mask & ~@as(u32, 1 << 8)) == 0) return 3;
++        if ((mask & ~@as(u32, (1 << 5) | (1 << 10))) == 0) return 0;
++        if ((mask & ~@as(u32, (1 << 6) | (1 << 10))) == 0) return 1;
++        if ((mask & ~@as(u32, (1 << 8) | (1 << 12))) == 0) return 2;
++    }
++    if (lo == 8 and hi == 8) return 3;
++    if (lo >= 2 and hi <= 10) return 4;
++    if (lo >= 2 and hi <= 12) return 5;
++    return null;
++}
++
++pub fn epiSymbolTag(comptime kind: EpiKind, comptime pd: u32, comptime tag: []const u8) [:0]const u8 {
++    return std.fmt.comptimePrint("dsv41_x3ld_epi_{s}_{d}_{s}", .{ @tagName(kind), pd, tag });
++}
++
++pub fn epiR8SymbolTag(comptime kind: EpiKind, comptime tag: []const u8) [:0]const u8 {
++    return std.fmt.comptimePrint("dsv41_x3ld_epi_{s}_1_r8_{s}", .{ @tagName(kind), tag });
++}
+ 
+ pub fn epiSymbol(comptime kind: EpiKind, comptime pd: u32, comptime lo: u32, comptime hi: u32) [:0]const u8 {
+     return std.fmt.comptimePrint("dsv41_x3ld_epi_{s}_{d}_{d}_{d}", .{ @tagName(kind), pd, lo, hi });
+@@ -149,7 +173,8 @@ pub const Functions = struct {
+     /// gm2_kernel at GU2 (128-member gate / up, two inputs): x3gm3.cu's instance (TF_DSV41_GM_GU2)
+     gm2_gu2: Gm,
+     gm3: [v3_variants.len]Gm,
+-    epi: [3][epi_pds.len][ranges.len]cuda.Function, // [EpiKind][pd - 1][range]
++    epi: [3][epi_pds.len][epi_tags.len]cuda.Function, // [EpiKind][pd - 1][mask tag]
++    epi_r8: [3][epi_r8_count]cuda.Function, // [EpiKind][r8 tag], PD=1 compact 8-row 4-CTA/SM
+ 
+     pub fn resolveBase(experts: cuda.Module) !Functions {
+         var f: Functions = undefined;
+@@ -178,9 +203,14 @@ pub const Functions = struct {
+         inline for (pf_cfgs, 0..) |c, ci| inline for (ranges, 0..) |r, ri| {
+             f.pf[ci][ri] = try x3pf.function(pfSymbol(c[0], c[1], r[0], r[1]));
+         };
+-        inline for (.{ EpiKind.gu, EpiKind.dn, EpiKind.dnb }, 0..) |kind, ki| inline for (epi_pds, 0..) |pd, pi| inline for (ranges, 0..) |r, ri| {
+-            f.epi[ki][pi][ri] = try x3ld_epi.function(epiSymbol(kind, pd, r[0], r[1]));
+-        };
++        inline for (.{ EpiKind.gu, EpiKind.dn, EpiKind.dnb }, 0..) |kind, ki| {
++            inline for (epi_pds, 0..) |pd, pi| inline for (epi_tags, 0..) |tag, ti| {
++                f.epi[ki][pi][ti] = try x3ld_epi.function(epiSymbolTag(kind, pd, tag));
++            };
++            inline for (epi_tags[0..epi_r8_count], 0..) |tag, ti| {
++                f.epi_r8[ki][ti] = try x3ld_epi.function(epiR8SymbolTag(kind, tag));
++            }
++        }
+         f.group_rot = try router_glue.function("router_group_rot");
+         inline for (gm_k2s, 0..) |k2, ki| {
+             inline for (.{ 1, 2 }) |xm| inline for (0..gu_tiles.len) |c| {
+@@ -257,6 +287,7 @@ pub const Grouped = struct {
+     nexp: usize, // uids.size(0)
+     lo: u32, // the widths' range over the table
+     hi: u32,
++    mask: u32 = 0, // exact bitmask of K2 widths present in this layer (0: fall back to [lo, hi])
+ 
+     fn add(g: Grouped, a: *cuda.Args) void {
+         for ([_]u64{ g.x0, g.x1, g.tp0, g.tp1, g.k2_0, g.k2_1, g.uids, g.ucount, g.members, g.z }) |v| a.add(v);
+@@ -311,15 +342,16 @@ pub fn epiTicketWords(g: Grouped, kind: EpiKind) usize {
+ }
+ 
+ /// TF_DSV41_X3LD_EPI's checks: x3ld's at nt 8 and pd 1 / 2, plus the fused tails' shapes (down: one split).
+-pub fn x3ldEpiCheck(g: Grouped, kind: EpiKind, pd: u32) Error!struct { pd: usize, range: usize } {
+-    const c = try x3ldCheck(g, 8, pd, 0);
++pub fn x3ldEpiCheck(g: Grouped, kind: EpiKind, pd: u32) Error!struct { pd: usize, mask: usize } {
++    _ = try x3ldCheck(g, 8, pd, 0);
+     const pi = std.mem.indexOfScalar(u32, &epi_pds, pd) orelse return error.Unsupported;
++    const mi = epiMaskIndex(g.mask, g.lo, g.hi) orelse return error.Unsupported;
+     if (g.N % 128 != 0 or g.slots == 0 or g.slots > 32 or g.P % g.slots != 0) return error.Shape;
+     switch (kind) {
+         .gu => if (g.mats != 2) return error.Shape,
+         .dn, .dnb => if (g.mats != 1 or g.SK != 1) return error.Shape,
+     }
+-    return .{ .pd = pi, .range = c.range };
++    return .{ .pd = pi, .mask = mi };
+ }
+ 
+ pub const Ops = struct {
+@@ -337,14 +369,21 @@ pub const Ops = struct {
+     }
+ 
+     /// TF_DSV41_X3LD_EPI: x3ld (nt 8) with the gateup_epilogue (`gu`) or down_combine (`dn` / `dnb`) in its tail.
++    /// Grid order is (N/128, mats * SK * mt, nexp) for expert-grouped L2 locality; uses 4-CTA/SM r8 when maxm <= 8.
+     pub fn x3ldEpi(o: Ops, g: Grouped, kind: EpiKind, pd: u32, epi: Epi) !void {
++        return o.x3ldEpiOpt(g, kind, pd, epi, true);
++    }
++
++    pub fn x3ldEpiOpt(o: Ops, g: Grouped, kind: EpiKind, pd: u32, epi: Epi, allow_r8: bool) !void {
+         const c = try x3ldEpiCheck(g, kind, pd);
+         if (epi.ticket == 0 or epi.pick == 0) return error.Shape;
+-        const mt = (g.maxm + 15) / 16;
++        const use_r8 = allow_r8 and pd == 1 and g.maxm <= 8 and c.mask < epi_r8_count;
++        const mt = if (use_r8) @as(usize, 1) else (g.maxm + 15) / 16;
++        const func = if (use_r8) o.f.epi_r8[@backingInt(kind)][c.mask] else o.f.epi[@backingInt(kind)][c.pd][c.mask];
+         var a: cuda.Args = .{};
+         g.add(&a);
+         a.add(epi);
+-        try go(o.f.epi[@backingInt(kind)][c.pd][c.range], o.s, .{ g.nexp, g.N / 128, g.mats * g.SK * mt }, 128, 0, false, &a);
++        try go(func, o.s, .{ g.N / 128, g.mats * g.SK * mt, g.nexp }, 128, 0, false, &a);
+     }
+ 
+     /// x3pf (expert_prefill.grouped): the same Z, MTL member tiles a program.
+@@ -549,4 +588,10 @@ test "x3ld_epi checks" {
+     try std.testing.expectEqual(@as(usize, 4 * 40), epiTicketWords(d, .dn));
+     try std.testing.expectEqual(@as(usize, 28 * 1 * 9), epiTicketWords(g, .gu));
+     try std.testing.expectEqualStrings("dsv41_x3ld_epi_dnb_2_2_10", epiSymbol(.dnb, 2, 2, 10));
++    try std.testing.expectEqual(@as(?usize, 0), epiMaskIndex((1 << 5) | (1 << 10), 5, 10));
++    try std.testing.expectEqual(@as(?usize, 1), epiMaskIndex((1 << 6) | (1 << 10), 6, 10));
++    try std.testing.expectEqual(@as(?usize, 2), epiMaskIndex((1 << 8) | (1 << 12), 8, 12));
++    try std.testing.expectEqual(@as(?usize, 3), epiMaskIndex(1 << 8, 8, 8));
++    try std.testing.expectEqual(@as(?usize, 4), epiMaskIndex(0, 5, 10));
++    try std.testing.expectEqualStrings("dsv41_x3ld_epi_gu_1_r8_m6_10", epiR8SymbolTag(.gu, "m6_10"));
+ }
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index e99c3db6..7aadbdf3 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -21,6 +21,8 @@ const dense = dk.dense;
+ pub const Widths = struct {
+     dense: std.StringHashMapUnmanaged(u32) = .empty,
+     experts: std.AutoHashMapUnmanaged(u32, [2][2]u32) = .empty,
++    /// exact bitmask of K2 widths present across routed + shared experts per layer (gate/up, down)
++    experts_mask: std.AutoHashMapUnmanaged(u32, [2]u32) = .empty,
+     /// each routed layer's expert K2s present (bit k2 set), gate/up and down: x3gm runs one launch a width present
+     gm: std.AutoHashMapUnmanaged(u32, [2]u32) = .empty,
+     /// a release checkpoint's dense projections by weight prefix: FP8 blocks or BF16 (release_dense.zig)
+@@ -102,6 +104,10 @@ pub const Options = struct {
+     router_group_rot: bool = false,
+     /// TF_DSV41_X3LD_EPI: decode x3ld + epilogues as two fused launches (ticket words "s.ex.epi" / "s.dx.epi")
+     x3ld_epi: bool = false,
++    /// TF_DSV41_X3LD_EPI_R8: compact 8-row 4-CTA/SM x3ld_epi kernels when decode window rows <= 8 (default on)
++    x3ld_epi_r8: bool = true,
++    /// TF_DSV41_X3LD_EPI_PD: x3ld_epi prefetch ring depth (1 or 2; default 1 for zero-spill 4-CTA/SM r8)
++    x3ld_epi_pd: i64 = 1,
+     /// KV-only RMS feeding SWA store; separately gated, default off.
+     kv_norm_store: bool = false,
+     /// `r1` off but a twin's bindings that always take its trailing arguments, at their off values (same launches)
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 97688491..16c33c27 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -236,17 +236,19 @@ pub fn moe(e: *E, L: u32) !void {
+         // TF_DSV41_X3LD_EPI: the same x3ld work with the epilogues in its tail behind a last-arrival ticket; same bits
+         const mt = std.math.divCeil(i64, n, 16) catch unreachable;
+         const ticket = try e.buf("{s}.epi", .{sc}, .i32, &.{@max(P * mt * @divExact(I, 128), n * @divExact(D, 128))});
++        const emask = e.w.experts_mask.get(L) orelse [2]u32{ 0, 0 };
++        const pd = e.o.x3ld_epi_pd;
+         try e.ext("tf_dsv41_x3ld_epi_v1.gateup", &.{
+             xg,          xu,          tp_g,         tp_u,            k2_g,            k2_u,        uids,        ucount,
+             members,     z,           .{ .i = 2 },  .{ .i = D },     .{ .i = I },     .{ .i = P }, .{ .i = 4 }, .{ .i = slots },
+-            .{ .i = 2 }, .{ .i = 8 }, .{ .i = 1 },  .{ .i = gu[0] }, .{ .i = gu[1] }, pick,        svh_g,       svh_u,
+-            suh_d,       xd,          .{ .i = Et }, limit,           .{ .i = 1 },     ticket,
++            .{ .i = 2 }, .{ .i = 8 }, .{ .i = pd }, .{ .i = gu[0] }, .{ .i = gu[1] }, pick,        svh_g,       svh_u,
++            suh_d,       xd,          .{ .i = Et }, limit,           .{ .i = 1 },     ticket,      .{ .i = emask[0] }, .{ .b = e.o.x3ld_epi_r8 },
+         });
+         try e.ext("tf_dsv41_x3ld_epi_v1.down", &.{
+             xd,          xd,          tp_d,         tp_d,            k2_d,            k2_d,        uids,        ucount,
+             members,     z,           .{ .i = 1 },  .{ .i = I },     .{ .i = D },     .{ .i = P }, .{ .i = 1 }, .{ .i = slots },
+-            .{ .i = 2 }, .{ .i = 8 }, .{ .i = 1 },  .{ .i = dn[0] }, .{ .i = dn[1] }, pick,        svh_d,       y,
+-            cw,          out,         .{ .i = Et }, ticket,
++            .{ .i = 2 }, .{ .i = 8 }, .{ .i = pd }, .{ .i = dn[0] }, .{ .i = dn[1] }, pick,        svh_d,       y,
++            cw,          out,         .{ .i = Et }, ticket,          .{ .i = emask[1] }, .{ .b = e.o.x3ld_epi_r8 },
+         });
+         return;
+     }
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index ec6336b1..10cd6fd4 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -61,6 +61,7 @@ pub fn experts(f: dk.exl3.Functions) void {
+     };
+     for (f.pf) |cfg| for (cfg) |fun| note(fun, 128, 0, 1);
+     for (f.epi) |kind| for (kind) |cfg| for (cfg) |fun| note(fun, 128, 0, 1);
++    for (f.epi_r8) |kind| for (kind) |fun| note(fun, 128, 0, 1);
+     for (f.grouped) |cfg| for (cfg) |fun| note(fun, 128, 0, 1);
+     for (f.dequant) |fun| note(fun, 32, 0, 1);
+     note(f.group, 1024, 49152, 1);
+diff --git a/zig/src/families/deepseek_v41/gate_forward.zig b/zig/src/families/deepseek_v41/gate_forward.zig
+index 20d0ebf2..7a612ea6 100644
+--- a/zig/src/families/deepseek_v41/gate_forward.zig
++++ b/zig/src/families/deepseek_v41/gate_forward.zig
+@@ -42,16 +42,21 @@ pub fn widths(a: std.mem.Allocator, w: *const load.Weights, p: *const plan.Plan)
+     for (p.layers) |*l| {
+         if (l.experts[0].form != .exl3) continue; // MXFP4 experts: no EXL3 widths (release_moe.zig)
+         var r: [2][2]u32 = .{ .{ 99, 0 }, .{ 99, 0 } };
++        var emask: [2]u32 = .{ 0, 0 };
+         for ([_]usize{ 0, 2, 1 }, [_]usize{ 0, 0, 1 }) |proj, slot| {
+             for (l.experts[proj].form.exl3.layout.words) |words| {
+-                r[slot][0] = @min(r[slot][0], words / 8);
+-                r[slot][1] = @max(r[slot][1], words / 8);
++                const k2 = words / 8;
++                r[slot][0] = @min(r[slot][0], k2);
++                r[slot][1] = @max(r[slot][1], k2);
++                if (k2 < 32) emask[slot] |= @as(u32, 1) << @intCast(k2);
+             }
+             const sh = out.dense.get(try std.fmt.allocPrint(a, "L{d}.moe.shared.0.{s}", .{ l.index, ([_][]const u8{ "w1", "w2", "w3" })[proj] })) orelse return error.NoSharedExpert;
+             r[slot][0] = @min(r[slot][0], sh);
+             r[slot][1] = @max(r[slot][1], sh);
++            if (sh < 32) emask[slot] |= @as(u32, 1) << @intCast(sh);
+         }
+         try out.experts.put(a, l.index, r);
++        try out.experts_mask.put(a, l.index, emask);
+         // x3gm's widths present: the routed experts' gate (w1) and down (w2) K2s, the shared expert not among them
+         var gm: [2]u32 = .{ 0, 0 };
+         for (0..2) |proj| for (l.experts[proj].form.exl3.layout.words) |words| {
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_experts.zig b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+index 2e5bcbeb..03dc213e 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_experts.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+@@ -254,13 +254,16 @@ pub fn groupedExt(o: exl3.Ops, ext: []const u8, func: []const u8, args: []const
+     return true;
+ }
+ 
+-// tf_dsv41_x3ld_epi_v1 (TF_DSV41_X3LD_EPI): x3ld.grouped's arguments to hi, then the epilogue's, then the ticket words
++// tf_dsv41_x3ld_epi_v1 (TF_DSV41_X3LD_EPI): x3ld.grouped's arguments to hi, then the epilogue's, then ticket, optional mask & r8
+ pub fn x3ldEpiExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw) !bool {
+     const base = grouped_names ++ [_][]const u8{ "nt", "pd", "lo", "hi", "pick" };
+     if (is(func, "gateup")) {
+-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &(base ++ [_][]const u8{ "svh_g", "svh_u", "suh_d", "xd", "E", "limit", "act_mode", "ticket" }) };
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &(base ++ [_][]const u8{ "svh_g", "svh_u", "suh_d", "xd", "E", "limit", "act_mode", "ticket", "mask", "r8" }) };
+         if (try c.int(16) != 2 or try c.int(17) != 8) return error.Unsupported;
+-        try o.x3ldEpi(try groupedArgs(c, 19), .gu, try c.u(18), .{
++        var g = try groupedArgs(c, 19);
++        if ((try c.opt(30)) != null) g.mask = try c.u(30);
++        const allow_r8 = try c.boolean(31, true);
++        try o.x3ldEpiOpt(g, .gu, try c.u(18), .{
+             .pick = try c.ptr(21),
+             .sv0 = try c.ptr(22),
+             .sv1 = try c.ptr(23),
+@@ -270,15 +273,18 @@ pub fn x3ldEpiExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []co
+             .limit = @floatCast(try c.float(27)),
+             .act_mode = @intCast(try c.int(28)),
+             .ticket = try c.ptr(29),
+-        });
++        }, allow_r8);
+         return true;
+     }
+     if (is(func, "down")) {
+-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &(base ++ [_][]const u8{ "svh_d", "y", "wts", "out", "E", "ticket" }) };
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &(base ++ [_][]const u8{ "svh_d", "y", "wts", "out", "E", "ticket", "mask", "r8" }) };
+         if (try c.int(16) != 2 or try c.int(17) != 8) return error.Unsupported;
+         const out = try c.tensor(25);
+         if (out.dtype != .f32 and out.dtype != .bf16) return error.WrongArgument;
+-        try o.x3ldEpi(try groupedArgs(c, 19), if (out.dtype == .bf16) .dnb else .dn, try c.u(18), .{
++        var g = try groupedArgs(c, 19);
++        if ((try c.opt(28)) != null) g.mask = try c.u(28);
++        const allow_r8 = try c.boolean(29, true);
++        try o.x3ldEpiOpt(g, if (out.dtype == .bf16) .dnb else .dn, try c.u(18), .{
+             .pick = try c.ptr(21),
+             .sv0 = try c.ptr(22),
+             .y = try c.ptr(23),
+@@ -286,7 +292,7 @@ pub fn x3ldEpiExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []co
+             .out = out.ptr,
+             .E = @intCast(try c.int(26)),
+             .ticket = try c.ptr(27),
+-        });
++        }, allow_r8);
+         return true;
+     }
+     return false;
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 4fc47703..a9a02ec6 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -125,6 +125,16 @@ pub fn x3ldEpi(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_X3LD_EPI", get("TF_DSV41_X3LD_EPI"), false);
+ }
+ 
++/// TF_DSV41_X3LD_EPI_R8 (default 1): compact 8-row 4-CTA/SM x3ld_epi kernels when window rows <= 8.
++pub fn x3ldEpiR8(get: Get) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_X3LD_EPI_R8", get("TF_DSV41_X3LD_EPI_R8"), true);
++}
++
++/// TF_DSV41_X3LD_EPI_PD (1 or 2, default 1): x3ld_epi prefetch ring depth.
++pub fn x3ldEpiPd(get: Get) !i64 {
++    return @import("sys").environment.value(i64, "TF_DSV41_X3LD_EPI_PD", get("TF_DSV41_X3LD_EPI_PD"), 1);
++}
++
+ /// The decode R1 set (ATTN_SPLIT=4 and seven switches at 1), or TF_DSV41_R1 (wins): R1 runs whole or not at all.
+ pub fn r1(get: Get) !bool {
+     if (get("TF_DSV41_R1")) |v| return @import("sys").environment.value(bool, "TF_DSV41_R1", v, false);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 0b2194ed..23eb698d 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -24,6 +24,8 @@ const prefillRows = pk.prefillRows;
+ const routerGroupRot = pk.routerGroupRot;
+ const streamRb = pk.streamRb;
+ const x3ldEpi = pk.x3ldEpi;
++const x3ldEpiR8 = pk.x3ldEpiR8;
++const x3ldEpiPd = pk.x3ldEpiPd;
+ 
+ /// The knobs onto a forward before its buffer plan, on every rank; R1 is read where the forward is made (`r1`).
+ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+@@ -31,6 +33,8 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.kv_norm_store = try kvNormStore(&env);
+     f.opts.router_group_rot = try routerGroupRot(&env);
+     f.opts.x3ld_epi = try x3ldEpi(&env);
++    f.opts.x3ld_epi_r8 = try x3ldEpiR8(&env);
++    f.opts.x3ld_epi_pd = try x3ldEpiPd(&env);
+     f.opts.pfd = try pfDense(a, io, &env);
+     // TF_DSV41_PF_4K: the forward's own options keep 2,048-row segments; 4,096-row ones use the prefill workspace
+     const big = try pf4k(&env);
+@@ -96,7 +100,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     log.info("KV norm/store fusion: {s}", .{if (f.opts.kv_norm_store) "on" else "off"});
+     log.info("router grouping/rotation fusion: {s}", .{if (f.opts.router_group_rot) "on" else "off"});
+     if (f.opts.index_bound) log.info("index bound: decode index scores stop at each row's own keys (_scores_b)", .{});
+-    if (f.opts.x3ld_epi) log.info("x3ld epilogues: gateup_epilogue / down_combine fused into the decode expert streamer (TF_DSV41_X3LD_EPI)", .{});
++    if (f.opts.x3ld_epi) log.info("x3ld epilogues: gateup_epilogue / down_combine fused into decode expert streamer (TF_DSV41_X3LD_EPI; r8={s}, pd={d})", .{ if (f.opts.x3ld_epi_r8) "on" else "off", f.opts.x3ld_epi_pd });
+     if (f.opts.stream_rb == 1) log.info("stream top-k: _stream_pf (the next tile's key loads issued ahead)", .{});
+     if (f.opts.stream_rb > 1) log.info("stream top-k: {d} rows a program (_stream_rb{d})", .{ f.opts.stream_rb, f.opts.stream_rb });
+     if (f.opts.pf_tbo) log.info("prefill tbo: encoder segments two at a time on two streams, x3gm on at most {d} SMs (0: all){s}", .{ dk.exl3.gm_sms_cap, if (f.opts.pf_overlap > 0) "; TF_DSV41_PF_OVERLAP is off under it" else "" });
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 2454774b..a52a4c87 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -47,6 +47,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_KV_SKIP_CLEAN_SYNC", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FLOAT_LINEAR", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ROUTER_GROUP_ROT", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_X3LD_EPI_R8", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_X3LD_EPI_PD", .scope = .dsv41, .kind = .u32, .trim = " ", .only = &.{ 1, 2 }, .forms = "1 or 2" },
+     .{ .name = "TF_DSV41_SCHEMA_PROMPT", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_TOOL_GRAMMAR", .scope = .dsv41, .kind = .flag, .trim = " ", .alias_of = "TENSORFOLD_TOOL_GRAMMAR", .forms = "0 or 1 (ignored while TENSORFOLD_TOOL_GRAMMAR is set)" },
+     .{ .name = "TF_DSV41_PIECE_RUNS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-- 
+2.56.1
+

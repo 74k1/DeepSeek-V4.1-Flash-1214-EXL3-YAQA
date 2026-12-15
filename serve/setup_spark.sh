@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Turnkey non-NixOS (Ubuntu / DGX OS) setup script for 2x NVIDIA DGX Sparks.
+# Per-node setup script for 2x NVIDIA DGX Sparks (Ubuntu / DGX OS).
 #
 # Run once on EACH node (with `--rank 0` on head and `--rank 1` on worker):
-#   cp serve/env.spark.example serve/spark.env        # MiaAI-Lab 0001-0074 wins (recommended)
-#   # or: cp serve/env.jayleaton.example serve/spark.env  # Jayleaton 0001-0095 profile
+#   cp serve/env.spark.example serve/spark.env
 #   # edit serve/spark.env (paths, rank, CX-7 IP/HCA)
 #   ./serve/setup_spark.sh --rank 0 [--with-ablit] [--skip-build]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CONFIG="${CONFIG:-${SCRIPT_DIR}/spark.env}"
 RANK=""
 WITH_ABLIT=0
@@ -36,13 +36,10 @@ set -a
 source "$CONFIG"
 set +a
 
-ENGINE_PROFILE="${ENGINE_PROFILE:-mia}"
-KIT_DIR="${DATA_ROOT}/tensorfold-kit"
-MIA_DIR="${DATA_ROOT}/mia-recipe"
 mkdir -p "${MODEL_DIR}" "${ENGRAM_SOURCE_DIR}" "${ENGRAM_DIR}" "${ASSETS_DIR}" \
   "${PREPARED_DIR}" "${STATE_DIR}/sessions" "${CACHE_DIR}"
 
-echo "=== [1/5] Checking dependencies (docker, python3, hf CLI) ==="
+echo "=== [1/5] Checking dependencies (docker, python3, huggingface_hub) ==="
 command -v docker >/dev/null || { echo "docker is required." >&2; exit 1; }
 command -v python3 >/dev/null || { echo "python3 is required." >&2; exit 1; }
 if ! command -v hf >/dev/null && ! python3 -c "import huggingface_hub" 2>/dev/null; then
@@ -67,22 +64,14 @@ else:
 PY
 }
 
-git_sync() {
-  local repo="$1" rev="$2" dest="$3"
-  if [[ ! -d "${dest}/.git" ]]; then
-    git clone "${repo}" "${dest}"
+echo "=== [2/5] Building or verifying TensorFold Zig image (${IMAGE}) ==="
+if ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
+  if [[ "${SKIP_BUILD}" == "1" ]]; then
+    echo "WARNING: Docker image '${IMAGE}' not found locally (--skip-build set)."
+  else
+    echo "Building ${IMAGE} from vanilla ashhart/TensorFold @ ${TENSORFOLD_REV:-0d6f769775afd2e66896eb1081b59c7a1318155c} + patches/tensorfold/01..08..."
+    docker build -f "${SCRIPT_DIR}/Dockerfile" -t "${IMAGE}" "${ROOT_DIR}"
   fi
-  git -C "${dest}" fetch --all --tags -q
-  git -C "${dest}" checkout -q "${rev}"
-}
-
-echo "=== [2/5] Fetching pinned engine recipe(s) (profile=${ENGINE_PROFILE}) ==="
-git_sync "${TENSORFOLD_KIT_REPO}" "${TENSORFOLD_KIT_REV}" "${KIT_DIR}"
-if [[ ! -f "${CACHE_DIR}/pfdense-table.json" && -f "${KIT_DIR}/config/pfdense-table.json" ]]; then
-  cp "${KIT_DIR}/config/pfdense-table.json" "${CACHE_DIR}/pfdense-table.json"
-fi
-if [[ "${ENGINE_PROFILE}" == "mia" && -n "${MIA_RECIPE_REPO:-}" ]]; then
-  git_sync "${MIA_RECIPE_REPO}" "${MIA_RECIPE_REV}" "${MIA_DIR}"
 fi
 
 echo "=== [3/5] Downloading & verifying DeepSeek-V4.1-Flash-1214 EXL3-YAQA stock pack ==="
@@ -94,22 +83,24 @@ elif [[ -f "${MODEL_DIR}/SHA256SUMS" ]]; then
   (cd "${MODEL_DIR}" && sha256sum -c SHA256SUMS)
 fi
 
-echo "=== [4/5] Packing 1214 Engram shards for rank ${RANK} ==="
+echo "=== [4/5] Packing 1214 Engram shards for rank ${RANK} (tf-dsv41-engram-pack) ==="
 if [[ -f "${ENGRAM_DIR}/engram-l1-r${RANK}of2.bin" && -f "${ENGRAM_DIR}/engram-l14-r${RANK}of2.bin" ]]; then
-  echo "Packed 1214 Engram files already exist in ${ENGRAM_DIR}; skipping download."
+  echo "Packed 1214 Engram files already exist in ${ENGRAM_DIR}; skipping."
 else
   hf_dl "${HF_ENGRAM_REPO}" "${HF_ENGRAM_REVISION}" "${ENGRAM_SOURCE_DIR}" \
-    model.safetensors.index.json model-00047-of-00048.safetensors model-00048-of-00048.safetensors
-  python3 "${KIT_DIR}/scripts/pack_engram.py" \
-    --src "${ENGRAM_SOURCE_DIR}" \
-    --config "${MODEL_DIR}/config.json" \
-    --out "${ENGRAM_DIR}" \
-    --rank "${RANK}"
-  python3 "${KIT_DIR}/scripts/pack_engram.py" \
-    --src "${ENGRAM_SOURCE_DIR}" \
-    --config "${MODEL_DIR}/config.json" \
-    --check "${ENGRAM_DIR}" \
-    --rank "${RANK}"
+    config.json model.safetensors.index.json model-00047-of-00048.safetensors model-00048-of-00048.safetensors
+  docker image inspect "${IMAGE}" >/dev/null 2>&1 || {
+    echo "Docker image '${IMAGE}' is required to run tf-dsv41-engram-pack. Build it first or re-run without --skip-build." >&2
+    exit 1
+  }
+  docker run --rm --init \
+    -v "${ENGRAM_SOURCE_DIR}:/engram-src:ro" \
+    -v "${ENGRAM_DIR}:/engram-out" \
+    "${IMAGE}" tf-dsv41-engram-pack pack /engram-src /engram-out --rank "${RANK}" --world 2
+  docker run --rm --init \
+    -v "${ENGRAM_SOURCE_DIR}:/engram-src:ro" \
+    -v "${ENGRAM_DIR}:/engram-out:ro" \
+    "${IMAGE}" tf-dsv41-engram-pack verify /engram-src /engram-out --rank "${RANK}" --world 2
 fi
 
 if [[ "${WITH_ABLIT}" == "1" ]]; then
@@ -126,27 +117,29 @@ if [[ "${WITH_ABLIT}" == "1" ]]; then
     --dst "${ABLIT_OUT}" \
     --wo-b "${ABLIT_SRC}/exl3_wo_b_l10_35.safetensors"
   echo "Grafted abliterated 1214 pack ready at ${ABLIT_OUT}."
+  echo "Set ABLIT_MODEL_DIR=${ABLIT_OUT} in ${CONFIG} to serve stock and -Ablit simultaneously."
 fi
 
-echo "=== [5/5] Checking TensorFold Zig image & AOT assets ==="
-if ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
-  if [[ "${SKIP_BUILD}" == "1" ]]; then
-    echo "WARNING: Docker image '${IMAGE}' not found locally (--skip-build set)."
-  elif [[ "${ENGINE_PROFILE}" == "mia" ]]; then
-    echo "Docker image '${IMAGE}' not found locally."
-    echo "Build MiaAI-Lab's 0001-0074 sm_121 image and AOT assets from ${MIA_DIR}:"
-    echo "  cd ${MIA_DIR} && MODEL_DIR=${MODEL_DIR} ./scripts/prepare.sh"
-    echo "Then tag or set IMAGE= in ${CONFIG} to match the built image."
-  else
-    echo "Docker image '${IMAGE}' not found locally."
-    echo "Build Jayleaton's 0001-0095 sm_121 image and AOT assets following ${KIT_DIR}/docs/ZIG-SERVE.md,"
-    echo "or set IMAGE= in ${CONFIG} to your existing TensorFold Zig image."
-  fi
+echo "=== [5/5] Checking AOT serving assets (${ASSETS_DIR}) ==="
+if [[ ! -s "${ASSETS_DIR}/engram-token-map.bin" ]] && docker image inspect "${IMAGE}" >/dev/null 2>&1; then
+  echo "Generating engram-token-map.bin via tf-dsv41-token-map..."
+  docker run --rm --init \
+    -v "${MODEL_DIR}:/model:ro" \
+    -v "${ASSETS_DIR}:/assets" \
+    "${IMAGE}" tf-dsv41-token-map \
+      --tokenizer /model/tokenizer.json \
+      --config /model/config.json \
+      --output /assets/engram-token-map.bin
+fi
+if [[ ! -s "${ASSETS_DIR}/rope.bin" || ! -s "${ASSETS_DIR}/aot/aot.json" ]]; then
+  echo "NOTE: ${ASSETS_DIR} still requires sm_121 AOT Triton cubins (aot/aot.json) and rope.bin."
+  echo "See patches/tensorfold/README.md and upstream TensorFold docs/recipes/deepseek-v41-cuda.md."
+  echo "Run ./serve/run_rank.sh ${RANK} --check-aot to generate needs.json for this profile."
 fi
 
-echo "=== Setup complete for rank ${RANK}! ==="
-echo "Recommended host clock lock on both Sparks: sudo nvidia-smi -lgc 0,2200"
+echo "=== Setup complete for rank ${RANK} ==="
+echo "Recommended host kernel tuning on both Sparks:"
+echo "  sudo sysctl -w vm.compaction_proactiveness=0"
+echo "  echo never | sudo tee /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/defrag"
 echo "Start rank 1 (worker) first, then rank 0 (head):"
 echo "  ./serve/run_rank.sh ${RANK}"
-echo "Or with Docker Compose:"
-echo "  docker compose -f serve/docker-compose.yml --env-file ${CONFIG} --profile rank${RANK} up -d"

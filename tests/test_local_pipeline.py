@@ -34,6 +34,21 @@ class TestLocalPipeline(unittest.TestCase):
             res = subprocess.run(["bash", "-n", str(p)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"Bash syntax error in {p}: {res.stderr}")
 
+    def test_tensorfold_patch_series_present_and_numbered(self):
+        pdir = ROOT / "patches" / "tensorfold"
+        patches = sorted(pdir.glob("0*.patch"))
+        self.assertEqual(len(patches), 8, f"Expected 8 numbered TensorFold patches, found {[p.name for p in patches]}")
+        for idx, p in enumerate(patches, start=1):
+            self.assertTrue(p.name.startswith(f"{idx:02d}-"), f"Unexpected patch prefix: {p.name}")
+            text = p.read_text()
+            self.assertIn("--- a/", text, f"{p.name} missing unified diff header")
+            self.assertIn("+++ b/", text, f"{p.name} missing unified diff header")
+        readme = (pdir / "README.md").read_text()
+        self.assertIn("0d6f769775afd2e66896eb1081b59c7a1318155c", readme)
+        dockerfile = (ROOT / "serve" / "Dockerfile").read_text()
+        self.assertIn("0d6f769775afd2e66896eb1081b59c7a1318155c", dockerfile)
+        self.assertIn("patches/tensorfold", dockerfile)
+
     def test_seccomp_and_compose_artifacts(self):
         seccomp = json.loads((ROOT / "serve/seccomp-io-uring.json").read_text())
         names = {name for rule in seccomp.get("syscalls", []) for name in rule.get("names", [])}
@@ -117,98 +132,70 @@ class TestLocalPipeline(unittest.TestCase):
         self.assertIn("_, proxy_err, q_tensors = quantize_exl3(", ablit_text)
         self.assertNotIn("q_tensors, proxy_err = quantize_exl3(", ablit_text)
 
-    def test_serve_profiles_dry_run_and_guards(self):
-        """Verify Mia and Jayleaton profiles dry-run cleanly, reject auto placeholders, and enforce 4K grid."""
+    def test_unified_serve_profile_dry_run_and_guards(self):
+        """Verify unified profile dry-runs cleanly, rejects auto placeholders, and enforces 4K grid."""
         run_rank = ROOT / "serve/run_rank.sh"
+        env_path = ROOT / "serve/env.spark.example"
         base_env = {
             "PATH": "/usr/bin:/bin:/run/current-system/sw/bin",
             "TF_TP_MASTER": "192.168.100.10",
             "NCCL_SOCKET_IFNAME": "enp1s0f0np0",
-            "NCCL_IB_HCA": "mlx5_0",
+            "NCCL_IB_HCA": "mlx5_0,mlx5_2",
         }
 
         # Direct run_rank.sh must refuse literal "auto" CX-7 placeholders
         r_auto = subprocess.run(
             ["bash", str(run_rank), "0", "--dry-run"],
-            env={"PATH": base_env["PATH"], "CONFIG": str(ROOT / "serve/env.spark.example")},
+            env={"PATH": base_env["PATH"], "CONFIG": str(env_path)},
             capture_output=True,
             text=True,
         )
         self.assertNotEqual(r_auto.returncode, 0, "Expected direct run_rank.sh to reject literal auto")
         self.assertIn("only resolved by ./start.sh", r_auto.stderr)
 
-        for env_name, expected_flags in [
-            (
-                "env.spark.example",
-                [
-                    "TF_EXPERIMENTAL=deepseek",
-                    "TENSORFOLD_TOOL_GRAMMAR=0",
-                    "NCCL_CUMEM_ENABLE=0",
-                    "TF_TP_ROCE_HCA=mlx5_0",
-                    "TF_RANK_SECRET_FILE=/run/secrets/rank-secret",
-                    "seccomp-io-uring.json",
-                    "stack=67108864",
-                    "TF_DSV41_KV_SPLIT=0",
-                    "TF_DSV41_PF_DENSE_FP8=1",
-                    "TF_DSV41_MARKOV_FP8=1",
-                    "TF_DSV41_COPY_FIRST=1",
-                    "TF_DSV41_PREDICTION=1",
-                    "TF_DSV41_POOL_TOKENS=2097152",
-                    "tf-dsv41 follow",
-                ],
-            ),
-            (
-                "env.jayleaton.example",
-                [
-                    "NCCL_CUMEM_ENABLE=0",
-                    "TF_TP_ROCE_HCA=mlx5_0",
-                    "TF_RANK_SECRET_FILE=/run/secrets/rank-secret",
-                    "seccomp-io-uring.json",
-                    "stack=67108864",
-                    "TF_DSV41_PF_4K=1",
-                    "TF_DSV41_GM_V3=1",
-                    "TF_DSV41_SESSION_LCP_RESUME=1",
-                    "TF_DSV41_POOL_TOKENS=2097152",
-                    "tf-dsv41 follow",
-                ],
-            ),
-        ]:
-            env_path = ROOT / "serve" / env_name
-            r0 = subprocess.run(
-                ["bash", str(run_rank), "0", "--dry-run"],
-                env={**base_env, "CONFIG": str(env_path)},
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(r0.returncode, 0, f"{env_name} rank 0 dry-run failed: {r0.stderr}")
-            r1 = subprocess.run(
-                ["bash", str(run_rank), "1", "--dry-run"],
-                env={**base_env, "CONFIG": str(env_path)},
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(r1.returncode, 0, f"{env_name} rank 1 dry-run failed: {r1.stderr}")
-            combined = r0.stdout + "\n" + r1.stdout
-            for flag in expected_flags:
-                self.assertIn(flag, combined, f"{env_name} missing {flag}")
-            for single in ("TF_TP_RANK=", "TF_TP_MASTER=", "TF_TP_ROCE_HCA=", "TF_COMM_BACKEND="):
-                self.assertEqual(r0.stdout.count(single), 1, f"{env_name} duplicated {single}")
-            self.assertNotIn("TF_DSV41_VISION_ADDR=", r0.stdout)
-
-        # Vision sidecar opt-in injects default TF_DSV41_VISION_ADDR cleanly
-        r_vis = subprocess.run(
+        r0 = subprocess.run(
             ["bash", str(run_rank), "0", "--dry-run"],
-            env={**base_env, "CONFIG": str(ROOT / "serve/env.spark.example"), "VISION_SIDECAR": "1"},
+            env={**base_env, "CONFIG": str(env_path)},
             capture_output=True,
             text=True,
         )
-        self.assertEqual(r_vis.returncode, 0, f"VISION_SIDECAR=1 dry-run failed: {r_vis.stderr}")
-        self.assertIn("TF_DSV41_VISION_ADDR=127.0.0.1:18950", r_vis.stdout)
+        self.assertEqual(r0.returncode, 0, f"rank 0 dry-run failed: {r0.stderr}")
+        r1 = subprocess.run(
+            ["bash", str(run_rank), "1", "--dry-run"],
+            env={**base_env, "CONFIG": str(env_path)},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r1.returncode, 0, f"rank 1 dry-run failed: {r1.stderr}")
+        combined = r0.stdout + "\n" + r1.stdout
+        import shlex
+        tokens = set(shlex.split(r0.stdout) + shlex.split(r1.stdout))
+        for flag in (
+            "TF_EXPERIMENTAL=deepseek",
+            "NCCL_CUMEM_ENABLE=0",
+            "TF_TP_ROCE_HCA=mlx5_0,mlx5_2",
+            "TF_RANK_SECRET_FILE=/run/secrets/rank-secret",
+            "TF_DSV41_KV_SPLIT=0",
+            "TF_DSV41_DEPTH_JOINT=2",
+            "TF_DSV41_PF_4K=0",
+            "TF_DSV41_PREFILL_CHUNK=2048",
+            "TF_DSV41_COPY_FIRST=1",
+            "TF_DSV41_PREDICTION=1",
+            "TF_DSV41_POOL_TOKENS=2097152",
+            "TF_DSV41_CALIB_DIR=/state/calib-zig-clean",
+            "stack=67108864",
+        ):
+            self.assertIn(flag, tokens, f"missing {flag}")
+        for substr in ("seccomp-io-uring.json", "--reasoning-effort high", "tf-dsv41 follow"):
+            self.assertIn(substr, combined, f"missing {substr}")
+        self.assertNotIn("TENSORFOLD_REPO=", combined)
+        for single in ("TF_TP_RANK=", "TF_TP_MASTER=", "TF_TP_ROCE_HCA=", "TF_COMM_BACKEND="):
+            self.assertEqual(r0.stdout.count(single), 1, f"duplicated {single}")
 
         # Off-grid POOL_TOKENS (not a multiple of 4096) must be rejected when GRAPHS=1
         with tempfile.TemporaryDirectory() as td:
             bad = Path(td) / "bad.env"
-            bad.write_text((ROOT / "serve/env.spark.example").read_text().replace("2097152", "2100000"))
+            bad.write_text(env_path.read_text().replace("2097152", "2100000"))
             r_bad = subprocess.run(
                 ["bash", str(run_rank), "0", "--dry-run"],
                 env={**base_env, "CONFIG": str(bad)},
@@ -219,38 +206,24 @@ class TestLocalPipeline(unittest.TestCase):
             self.assertIn("multiple of 4096", r_bad.stderr)
 
     def test_one_click_start_and_stop_dry_run(self):
-        """Verify top-level one-click start.sh and stop.sh dry-run cleanly across both profiles."""
+        """Verify top-level one-click start.sh and stop.sh dry-run cleanly for stock and concurrent --with-ablit."""
         base_env = {
             "PATH": "/usr/bin:/bin:/run/current-system/sw/bin",
             "DRY_RUN": "1",
             "WORKER": "spark@192.0.2.2",
         }
-        for profile in ("mia", "jayleaton"):
-            env = {**base_env, "ENGINE_PROFILE": profile}
-            rs = subprocess.run(["bash", str(ROOT / "start.sh")], env=env, capture_output=True, text=True)
-            self.assertEqual(rs.returncode, 0, f"start.sh dry-run ({profile}) failed: {rs.stderr}")
-            self.assertIn("Rank 1 (spark@192.0.2.2)", rs.stdout)
-            self.assertIn("Rank 0 (local)", rs.stdout)
-            self.assertIn("tf-dsv41 follow", rs.stdout)
-            self.assertIn("TF_RANK_SECRET_FILE=/run/secrets/rank-secret", rs.stdout)
-            self.assertIn("seccomp-io-uring.json", rs.stdout)
+        rs = subprocess.run(["bash", str(ROOT / "start.sh")], env=base_env, capture_output=True, text=True)
+        self.assertEqual(rs.returncode, 0, f"start.sh dry-run failed: {rs.stderr}")
+        self.assertIn("Rank 1 (spark@192.0.2.2)", rs.stdout)
+        self.assertIn("Rank 0 (local)", rs.stdout)
+        self.assertIn("tf-dsv41 follow", rs.stdout)
+        self.assertIn("TF_RANK_SECRET_FILE=/run/secrets/rank-secret", rs.stdout)
+        self.assertIn("seccomp-io-uring.json", rs.stdout)
 
-        # Vision sidecar dry-run under start.sh
-        rv = subprocess.run(
-            ["bash", str(ROOT / "start.sh")],
-            env={**base_env, "ENGINE_PROFILE": "mia", "VISION_SIDECAR": "1"},
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(rv.returncode, 0, f"start.sh VISION_SIDECAR=1 dry-run failed: {rv.stderr}")
-        self.assertIn("/vision/vision_encoder.py", rv.stdout)
-        self.assertIn("--port 18950", rv.stdout)
-        self.assertIn("TF_DSV41_VISION_ADDR=127.0.0.1:18950", rv.stdout)
-
-        # Optional --with-ablit wires concurrent overlay mount on both ranks
+        # Optional --with-ablit wires concurrent Stock + -Ablit overlay mount on both ranks
         ra = subprocess.run(
             ["bash", str(ROOT / "start.sh"), "--with-ablit"],
-            env={**base_env, "ENGINE_PROFILE": "mia"},
+            env=base_env,
             capture_output=True,
             text=True,
         )

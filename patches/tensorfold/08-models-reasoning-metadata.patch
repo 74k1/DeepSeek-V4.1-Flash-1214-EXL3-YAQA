@@ -1,0 +1,143 @@
+From: 74k1 <74k1@users.noreply.github.com>
+Subject: [PATCH 08/08] server/status_models: DeepSeek-V4.1 4-mode reasoning, zero pricing, supported_parameters
+
+Advertise only the four distinct DeepSeek-V4.1-1214 thinking modes
+(["none", "low", "high", "max"], default_effort "high") in /v1/models while
+keeping request-side alias compatibility (minimal/medium/xhigh), and include
+self-hosted zero pricing plus capability-derived supported_parameters.
+
+--- a/zig/src/server/status_models.zig
++++ b/zig/src/server/status_models.zig
+@@ -118,14 +118,35 @@
+     const data = try a.alloc(Value, ids.len);
+     const reasoning = try modelReasoning(a, srv);
+     const limits = try @import("request_limits.zig").Limits.of(info, srv.config.default_max_tokens).value(a);
++    const ds_pricing = if (srv.text.native_deepseek) try zeroPricing(a) else null;
++    const ds_params = if (srv.text.native_deepseek) try supportedParameters(a, info, reasoning != null) else null;
+     for (ids, data) |id, *slot| {
+         slot.* = try modelValue(a, id, info, created, reasoning, .of(info.vision, srv.video_decoder, info.audio != null));
+         try slot.get("capabilities").?.object.put(a, "limits", limits);
++        if (ds_pricing) |pr| try slot.object.put(a, "pricing", pr);
++        if (ds_params) |sp| try slot.object.put(a, "supported_parameters", .{ .array = sp });
+     }
+     return data;
+ }
+ 
+ pub fn modelReasoning(a: Allocator, srv: *const Server) Allocator.Error!?Value {
++    if (srv.text.native_deepseek) {
++        // DeepSeek-V4.1-1214 has four distinct thinking modes (off, 50, 75, 100);
++        // aliases (minimal/medium/xhigh) remain accepted on requests.
++        const levels = [_][]const u8{ "none", "low", "high", "max" };
++        const raw = srv.effortFor(null) orelse "high";
++        const def: []const u8 = if (!srv.config.enable_thinking)
++            "none"
++        else if (std.mem.eql(u8, raw, "low") or std.mem.eql(u8, raw, "minimal"))
++            "low"
++        else if (std.mem.eql(u8, raw, "max"))
++            "max"
++        else if (std.mem.eql(u8, raw, "none"))
++            "none"
++        else
++            "high";
++        return try reasoningValue(a, srv.config.enable_thinking, false, def, &levels);
++    }
+     const consumes_effort = std.mem.indexOf(u8, srv.text.templateSource(), "reasoning_effort") != null;
+     const thinks = consumes_effort or srv.thinking_switch or srv.effort_levels.len > 0 or srv.think_close.len > 0;
+     return if (thinks)
+@@ -134,6 +155,44 @@
+         null;
+ }
+ 
++fn zeroPricing(a: Allocator) Allocator.Error!Value {
++    const pr = try json.newObject(a);
++    try pr.put(a, "prompt", .{ .string = "0" });
++    try pr.put(a, "completion", .{ .string = "0" });
++    return .{ .object = pr };
++}
++
++fn supportedParameters(a: Allocator, info: api.Info, has_reasoning: bool) Allocator.Error![]Value {
++    var out: std.ArrayList(Value) = .empty;
++    for ([_][]const u8{
++        "temperature",
++        "top_p",
++        "top_k",
++        "max_tokens",
++        "max_completion_tokens",
++        "stop",
++        "stream",
++        "stream_options",
++        "seed",
++        "tools",
++        "tool_choice",
++    }) |name| try out.append(a, .{ .string = name });
++    if (info.capability(.structures)) try out.append(a, .{ .string = "response_format" });
++    if (info.capability(.reasoning) and has_reasoning) try out.append(a, .{ .string = "reasoning_effort" });
++    if (info.capability(.thinking_budget)) try out.append(a, .{ .string = "thinking" });
++    if (info.capability(.logprobs)) {
++        try out.append(a, .{ .string = "logprobs" });
++        try out.append(a, .{ .string = "top_logprobs" });
++    }
++    if (info.capability(.penalties)) {
++        try out.append(a, .{ .string = "presence_penalty" });
++        try out.append(a, .{ .string = "frequency_penalty" });
++    }
++    if (info.capability(.repetition_penalty)) try out.append(a, .{ .string = "repetition_penalty" });
++    try out.append(a, .{ .string = "prediction" });
++    return out.items;
++}
++
+ /// Discovery extensions report the loaded engine's prompt-plus-reply limit; zero leaves it unspecified.
+ pub fn modelValue(a: Allocator, id: []const u8, info: api.Info, created: i64, reasoning: ?Value, inputs: Inputs) Allocator.Error!Value {
+     const m = try json.newObject(a);
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -530,3 +530,49 @@
+         try std.testing.expectEqual(info.capability(.thinking_applicable), flags.get("thinking_applicable").?.bool);
+     };
+ }
++
++
++test "model discovery publishes 4 DeepSeek-V4.1 reasoning modes, zero pricing, and supported_parameters" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var f = try @import("hf_eos_fixture.zig").Fixture.init(a, std.testing.io, null);
++    defer f.deinit();
++    var problem: []const u8 = "";
++    const hf = try @import("hf_text.zig").HfText.load(a, std.testing.io, f.path, null, a, &problem);
++    defer hf.deinit();
++    var text = hf.text();
++    text.native_deepseek = true;
++    var ctx: u8 = 0;
++    const srv = try Server.init(a, std.testing.io, EffortEngine.engine(&ctx), text, .{
++        .served_name = "DeepSeek-V4.1-Flash-1214",
++        .model_ids = &.{"DeepSeek-V4.1-Flash-1214"},
++        .enable_thinking = true,
++        .use_drafts = false,
++    }, null);
++    defer srv.deinit();
++    const list = try discovery.entries(srv, a, srv.config.model_ids);
++    try std.testing.expectEqual(@as(usize, 1), list.len);
++    const reason = list[0].get("reasoning").?;
++    try std.testing.expect(reason.get("default_enabled").?.bool);
++    try std.testing.expectEqualStrings("high", reason.get("default_effort").?.string);
++    const effs = reason.get("supported_efforts").?.array;
++    const want = [_][]const u8{ "none", "low", "high", "max" };
++    try std.testing.expectEqual(want.len, effs.len);
++    for (want, effs) |w, got| try std.testing.expectEqualStrings(w, got.string);
++    const pr = list[0].get("pricing").?;
++    try std.testing.expectEqualStrings("0", pr.get("prompt").?.string);
++    try std.testing.expectEqualStrings("0", pr.get("completion").?.string);
++    const params = list[0].get("supported_parameters").?.array;
++    var has_re = false;
++    var has_pred = false;
++    var has_lp = false;
++    for (params) |v| {
++        if (std.mem.eql(u8, v.string, "reasoning_effort")) has_re = true;
++        if (std.mem.eql(u8, v.string, "prediction")) has_pred = true;
++        if (std.mem.eql(u8, v.string, "logprobs")) has_lp = true;
++    }
++    try std.testing.expect(has_re);
++    try std.testing.expect(has_pred);
++    try std.testing.expect(!has_lp);
++}

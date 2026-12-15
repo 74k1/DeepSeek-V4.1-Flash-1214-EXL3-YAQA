@@ -4,7 +4,7 @@
 # Drives rank 0 locally and rank 1 over key-based SSH (WORKER=user@host),
 # auto-detects the direct ConnectX-7 RoCEv2 link when left unset/"auto",
 # and mirrors weights/images/assets from rank 0 to rank 1 so heavy downloads
-# happen once. Inspired by MiaAI-Lab's scripts/nodes.sh.
+# happen once.
 
 log()  { printf '[dsq] %s\n' "$*"; }
 warn() { printf '[dsq] WARN: %s\n' "$*" >&2; }

@@ -30,7 +30,6 @@ export WORKER
 source "${ROOT_DIR}/serve/nodes.sh"
 
 LOG_DIR="${LOG_DIR:-${STATE_DIR:-/tmp/dsq-logs}/logs}"
-VISION_CONTAINER="${VISION_CONTAINER:-dsv41-vision}"
 rc=0
 
 stop_local() {
@@ -50,7 +49,6 @@ stop_local() {
 }
 
 stop_local "tensorfold-zig-r0" "rank0"
-stop_local "${VISION_CONTAINER}" "vision"
 
 if [[ -n "${WORKER:-}" ]]; then
   if [[ "${DRY_RUN}" == "1" ]]; then

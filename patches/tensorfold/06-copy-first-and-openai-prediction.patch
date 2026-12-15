@@ -1,0 +1,546 @@
+From acde249c96268a028dbcbd36c6676d62092bf5bc Mon Sep 17 00:00:00 2001
+From: 74k1 <74k1@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 11:44:30 +0100
+Subject: [PATCH 6/6] 06-copy-first-and-openai-prediction: skip DSpark on copy
+ hits and seed OpenAI prediction spans
+
+---
+ zig/src/core/lane_rounds.zig                  |   1 +
+ zig/src/core/lane_stream.zig                  |   3 +-
+ zig/src/families/deepseek_v41/draft/lanes.zig |   2 +-
+ .../families/deepseek_v41/draft/lookup.zig    | 174 ++++++++++++++----
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../families/deepseek_v41/serve_engine.zig    |  13 +-
+ zig/src/families/deepseek_v41/serve_lanes.zig |  16 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   3 +
+ zig/src/server/chat.zig                       |   4 +-
+ zig/src/server/openai.zig                     |   2 +-
+ zig/src/server/replay_tokens.zig              |  56 ++++++
+ 11 files changed, 232 insertions(+), 44 deletions(-)
+
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index 4a2a629e..b8d374a0 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -58,6 +58,7 @@ pub const Rounds = struct {
+ pub const Proposers = struct {
+     ctx: *anyopaque,
+     make: *const fn (ctx: *anyopaque, gpa: Allocator, prompt: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer,
++    make_with_drafts: ?*const fn (ctx: *anyopaque, gpa: Allocator, prompt: []const u32, eos: []const u32, draft_token_ids: []const u32) anyerror!lanes.proposer.Proposer = null,
+     free: *const fn (ctx: *anyopaque, p: lanes.proposer.Proposer) void,
+ };
+ 
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index 80367857..278bbc7e 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -86,7 +86,8 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+     if (!memory_active) @import("lane_remote.zig").use(h, job, &reuse);
+     const handoff = !memory_active and @import("lane_export.zig").exporting(h, job, &reuse);
+     if (h.proposers) |ps| {
+-        job.custom = ps.make(ps.ctx, h.gpa, r.prompt, r.eos) catch return !h.drop(job, "the drafter could not start");
++        const seed = if (r.drafts) r.draft_token_ids else &.{};
++        job.custom = (if (ps.make_with_drafts) |make| make(ps.ctx, h.gpa, r.prompt, r.eos, seed) else ps.make(ps.ctx, h.gpa, r.prompt, r.eos)) catch return !h.drop(job, "the drafter could not start");
+     } else job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match, .vote_below = if (h.core.cfg.suffix_vote) h.core.cfg.enter_match else 0, .prior_reply = if (r.drafts) r.draft_token_ids else &.{}, .codec = r.copy_codec, .prompt_len = effective_prompt.len }) catch return !h.drop(job, "the drafter could not start");
+     const recall = if (memory_active) null else recalls.reader(h, job);
+     // Ours until Stream.init succeeds: the stream only borrows it, and a stream that never starts never frees it.
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 4b20fb0f..2b96ffd7 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -141,7 +141,7 @@ pub const Lanes = struct {
+         const shared = try arena.alloc(lanes.config.Cost, @min(v.len, batch_rows));
+         for (shared, 0..) |*w, i| w.* = .{ .width = @intCast(i + 1), .ms = v[i] };
+         const alloc = x.opts.lane_alloc;
+-        return .{ .fixed_draft_block = alloc, .learn_row_costs = alloc, .allocate_shared_drafts = alloc, .root_copies = alloc, .own_copy_rates = alloc, .lone_cost_tile = if (alloc) 4 else 0, .plain_guard = alloc, .exact_width = @intCast(max_r), .mtp = true, .speculate = true, .speculate_early = false, .drafts = if (x.policy.depth.set.hybrid.enabled) @intCast(max_r - 1) else x.opts.shape.block, .window_costs = window, .mtp_step_ms = 0.0, .hidden_rows = true, .batch_rows = batch_rows, .max_streams = x.opts.slots, .shared_costs = shared, .draft_probabilities = true, .draft_streams = true, .plain_streams = @intCast(x.opts.depth.plain_streams), .join_tail = x.target.vtable.tail != null and try envOn("TF_DSV41_TAIL_JOIN"), .piece_runs = try envOn("TF_DSV41_PIECE_RUNS"), .join_drafts = try envOn("TF_DSV41_JOIN_DRAFTS"), .replay_runs = try envOn("TF_DSV41_REPLAY_RUNS") };
++        return .{ .fixed_draft_block = alloc, .learn_row_costs = alloc, .allocate_shared_drafts = alloc, .root_copies = alloc, .own_copy_rates = alloc, .lone_cost_tile = if (alloc) 4 else 0, .plain_guard = alloc, .exact_width = @intCast(max_r), .mtp = true, .speculate = true, .speculate_early = false, .copy_first = try envOn("TF_DSV41_COPY_FIRST"), .drafts = if (x.policy.depth.set.hybrid.enabled) @intCast(max_r - 1) else x.opts.shape.block, .window_costs = window, .mtp_step_ms = 0.0, .hidden_rows = true, .batch_rows = batch_rows, .max_streams = x.opts.slots, .shared_costs = shared, .draft_probabilities = true, .draft_streams = true, .plain_streams = @intCast(x.opts.depth.plain_streams), .join_tail = x.target.vtable.tail != null and try envOn("TF_DSV41_TAIL_JOIN"), .piece_runs = try envOn("TF_DSV41_PIECE_RUNS"), .join_drafts = try envOn("TF_DSV41_JOIN_DRAFTS"), .replay_runs = try envOn("TF_DSV41_REPLAY_RUNS") };
+     }
+     /// TF_DSV41_PIECE_RUNS=1: a round's prompt pieces of several slots in one forward (default off).
+     fn envOn(name: [:0]const u8) !bool {
+diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
+index 01d4e9f9..e9e4bf00 100644
+--- a/zig/src/families/deepseek_v41/draft/lookup.zig
++++ b/zig/src/families/deepseek_v41/draft/lookup.zig
+@@ -6,6 +6,7 @@ const lanes = @import("lanes");
+ const costs_mod = @import("costs.zig");
+ const depth = @import("depth.zig");
+ const joint = @import("joint.zig");
++const hybrid_spark = @import("hybrid_spark.zig");
+ 
+ /// (shortest match of the band, prior p)
+ pub const bands = [_]struct { least: i64, prior: f64 }{ .{ .least = 0, .prior = 0.45 }, .{ .least = 8, .prior = 0.7 }, .{ .least = 16, .prior = 0.8 }, .{ .least = 32, .prior = 0.9 } };
+@@ -24,6 +25,7 @@ pub const copy_span_slope: f64 = 0.25;
+ /// An image row's virtual id base: never a token to draft
+ pub const vbase: u32 = 1 << 24;
+ pub const max_rows = depth.slot_rows; // 16
++pub const max_buf_rows = depth.max_slot_rows; // 64 (Hybrid Spark / wide copy windows)
+ 
+ pub fn bandOf(length: i64) usize {
+     var b: usize = 0;
+@@ -161,6 +163,11 @@ pub const SuffixIndex = struct {
+ 
+     /// In the highest matched band (>= min_match), prefer continuation up to `want`, then length, then recency.
+     pub fn matchRanked(x: *SuffixIndex, want: usize, min_match: i64) !Match {
++        return x.matchRankedFor(want, min_match, 0);
++    }
++
++    /// Like `matchRanked`, prioritizing explicit OpenAI prediction spans (`end < prediction_end`) over stale prompt text.
++    pub fn matchRankedFor(x: *SuffixIndex, want: usize, min_match: i64, prediction_end: usize) !Match {
+         const t = x.tokens.items;
+         const L = t.len;
+         if (L <= x.n) return .{ .len = 0, .end = -1 };
+@@ -170,30 +177,61 @@ pub const SuffixIndex = struct {
+         var best: Match = .{ .len = 0, .end = -1 };
+         var best_band: usize = 0;
+         var best_avail: usize = 0;
++        const consider = struct {
++            fn eval(
++                tokens: []const u32,
++                len_all: usize,
++                end: usize,
++                n_gram: usize,
++                max_reach: usize,
++                want_n: usize,
++                min_m: i64,
++                pred_end: usize,
++                b_match: *Match,
++                b_band: *usize,
++                b_avail: *usize,
++            ) void {
++                var length: usize = n_gram;
++                const limit = @min(max_reach, end);
++                while (length < limit and tokens[end - 1 - length] == tokens[len_all - 1 - length]) length += 1;
++                const len: i64 = @intCast(length);
++                if (len < min_m) {
++                    if (b_match.len < min_m and len > b_match.len) b_match.* = .{ .len = len, .end = @intCast(end) };
++                    return;
++                }
++                const b = bandOf(len);
++                const cap = @min(want_n, (len_all -| length) -| end);
++                var avail: usize = 0;
++                while (avail < cap and tokens[end + avail] < vbase) avail += 1;
++                if (avail == 0) return;
++                const in_pred = pred_end > 0 and end < pred_end;
++                const best_in_pred = pred_end > 0 and b_match.end >= 0 and @as(usize, @intCast(b_match.end)) < pred_end;
++                const take = b_match.len < min_m or
++                    (in_pred and !best_in_pred) or
++                    (in_pred == best_in_pred and (b > b_band.* or
++                        (b == b_band.* and (avail > b_avail.* or (avail == b_avail.* and len > b_match.len)))));
++                if (take) {
++                    b_match.* = .{ .len = len, .end = @intCast(end) };
++                    b_band.* = b;
++                    b_avail.* = avail;
++                }
++            }
++        }.eval;
+         const from = ends.items.len -| candidates;
+         var i = ends.items.len;
+         while (i > from) {
+             i -= 1;
+-            const end: usize = ends.items[i];
+-            var length: usize = x.n;
+-            const limit = @min(reach, end);
+-            while (length < limit and t[end - 1 - length] == t[L - 1 - length]) length += 1;
+-            const len: i64 = @intCast(length);
+-            if (len < min_match) {
+-                if (best.len < min_match and len > best.len) best = .{ .len = len, .end = @intCast(end) };
+-                continue;
+-            }
+-            const b = bandOf(len);
+-            const cap = @min(want, (L -| length) -| end);
+-            var avail: usize = 0;
+-            while (avail < cap and t[end + avail] < vbase) avail += 1;
+-            if (avail == 0) continue;
+-            const take = best.len < min_match or b > best_band or
+-                (b == best_band and (avail > best_avail or (avail == best_avail and len > best.len)));
+-            if (take) {
+-                best = .{ .len = len, .end = @intCast(end) };
+-                best_band = b;
+-                best_avail = avail;
++            consider(t, L, ends.items[i], x.n, reach, want, min_match, prediction_end, &best, &best_band, &best_avail);
++        }
++        // Seeded prediction spans live at the front of `ends`; scan them even when >64 prompt occurrences follow.
++        if (prediction_end > 0 and from > 0) {
++            var checked: usize = 0;
++            var j: usize = 0;
++            while (j < from and checked < candidates and ends.items[j] < prediction_end) : ({
++                j += 1;
++                checked += 1;
++            }) {
++                consider(t, L, ends.items[j], x.n, reach, want, min_match, prediction_end, &best, &best_band, &best_avail);
+             }
+         }
+         return best;
+@@ -201,9 +239,14 @@ pub const SuffixIndex = struct {
+ 
+     /// Up to `count` non-overlapping drafts from `matchRanked`, stopping before the suffix tail or any image row.
+     pub fn proposeRanked(x: *SuffixIndex, count: usize, min_match: i64, out: *std.ArrayList(u32)) !i64 {
++        return (try x.proposeRankedFor(count, min_match, 0, out)).len;
++    }
++
++    /// Like `proposeRanked`, returning the winning match `(len, end)` and honoring `prediction_end`.
++    pub fn proposeRankedFor(x: *SuffixIndex, count: usize, min_match: i64, prediction_end: usize, out: *std.ArrayList(u32)) !Match {
+         out.clearRetainingCapacity();
+-        const m = try x.matchRanked(count, min_match);
+-        if (m.end < 0 or m.len < min_match or count == 0) return m.len;
++        const m = try x.matchRankedFor(count, min_match, prediction_end);
++        if (m.end < 0 or m.len < min_match or count == 0) return m;
+         const t = x.tokens.items;
+         const end: usize = @intCast(m.end);
+         const tail = t.len -| @as(usize, @intCast(m.len));
+@@ -212,7 +255,24 @@ pub const SuffixIndex = struct {
+             if (d >= vbase) break;
+             try out.append(x.gpa, d);
+         }
+-        return m.len;
++        return m;
++    }
++
++    /// Like `propose`, returning the winning match `(len, end)` and prioritizing `prediction_end` when present.
++    pub fn proposeFor(x: *SuffixIndex, count: usize, min_match: i64, prediction_end: usize, out: *std.ArrayList(u32)) !Match {
++        if (prediction_end > 0) return x.proposeRankedFor(count, min_match, prediction_end, out);
++        out.clearRetainingCapacity();
++        const m = try x.match();
++        if (m.end < 0 or m.len < min_match or count == 0) return m;
++        const t = x.tokens.items;
++        const end: usize = @intCast(m.end);
++        for (0..count) |i| {
++            const j = end + i;
++            const d = if (j < t.len) t[j] else out.items[j - t.len];
++            if (d >= vbase) break;
++            try out.append(x.gpa, d);
++        }
++        return m;
+     }
+ 
+     /// Longest suffix match up to `extend_limit` plus runner-up next-token agreement for Hybrid Spark pricing.
+@@ -284,6 +344,7 @@ pub const Request = struct {
+     alt_len: usize = 0,
+     alt_head: usize = 0,
+     doubled: bool = false,
++    prediction_end: usize = 0, // exclusive end of seeded OpenAI prediction tokens (including sentinels)
+     kind: Kind = .serial,
+     band: usize = 0,
+     out: std.ArrayList(u32) = .empty,
+@@ -311,8 +372,19 @@ pub const Planner = struct {
+     }
+ 
+     pub fn start(p: *const Planner, gpa: Allocator, prompt: []const u32) !Request {
++        return p.startWithPrediction(gpa, prompt, &.{});
++    }
++
++    pub fn startWithPrediction(p: *const Planner, gpa: Allocator, prompt: []const u32, prediction: []const u32) !Request {
+         var r: Request = .{ .index = SuffixIndex.init(gpa, p.n) };
+-        if (p.set.lookup) try r.index.extend(prompt);
++        errdefer r.deinit();
++        if (p.set.lookup) {
++            if (prediction.len > 0) {
++                try hybrid_spark.seedPrediction(&r.index, prediction);
++                r.prediction_end = r.index.tokens.items.len;
++            }
++            try r.index.extend(prompt);
++        }
+         return r;
+     }
+ 
+@@ -353,20 +425,23 @@ pub const Planner = struct {
+         r.out.clearRetainingCapacity();
+         if (!drafts or room <= 0) return &.{};
+         if (p.set.lookup) {
+-            const cap: usize = @intCast(@min(p.set.max_rows - 1, room));
+-            const count: usize = if (p.set.copy_drafter and !r.doubled) @min(cap, initial_offer) else cap;
+-            const length = if (p.set.copy_drafter)
+-                try r.index.proposeRanked(count, p.set.min_match, &r.out)
++            const max_cap: usize = @min(@as(usize, @intCast(@max(1, p.set.max_rows - 1))), @min(max_buf_rows - 1, p.costs.verify.len -| 1));
++            const cap: usize = @min(max_cap, @as(usize, @intCast(room)));
++            const init_offer: usize = if (r.prediction_end > 0) @min(cap, 15) else initial_offer;
++            const count: usize = if (p.set.copy_drafter and !r.doubled) @min(cap, init_offer) else cap;
++            const matched = if (p.set.copy_drafter)
++                try r.index.proposeRankedFor(count, p.set.min_match, r.prediction_end, &r.out)
+             else
+-                try r.index.propose(count, p.set.min_match, &r.out);
++                try r.index.proposeFor(count, p.set.min_match, r.prediction_end, &r.out);
+             var ds = r.out.items;
+             for (ds, 0..) |d, i| if (std.mem.indexOfScalar(u32, eos, d) != null) {
+                 ds = ds[0..i];
+                 break;
+             };
+             if (ds.len > 0) {
+-                const b = bandOf(length);
+-                var qs: [max_rows]f64 = undefined;
++                const from_pred = r.prediction_end > 0 and matched.end >= 0 and @as(usize, @intCast(matched.end)) < r.prediction_end;
++                const b = if (from_pred) @max(bandOf(matched.len), 2) else bandOf(matched.len);
++                var qs: [max_buf_rows]f64 = undefined;
+                 const q = @min(pOf(r, b), 0.995);
+                 const probe = if (p.set.copy_drafter)
+                     b >= 1 and r.skipped[b] + 1 >= copy_probe_every
+@@ -429,7 +504,11 @@ pub const Proposer = struct {
+     kept_k: usize = 0,
+ 
+     pub fn init(planner: *const Planner, gpa: Allocator, prompt: []const u32, eos: []const u32) !Proposer {
+-        return .{ .planner = planner, .req = try planner.start(gpa, prompt), .eos = eos, .synced = prompt.len };
++        return initWithPrediction(planner, gpa, prompt, eos, &.{});
++    }
++
++    pub fn initWithPrediction(planner: *const Planner, gpa: Allocator, prompt: []const u32, eos: []const u32, prediction: []const u32) !Proposer {
++        return .{ .planner = planner, .req = try planner.startWithPrediction(gpa, prompt, prediction), .eos = eos, .synced = prompt.len };
+     }
+ 
+     pub fn deinit(x: *Proposer) void {
+@@ -492,3 +571,34 @@ test "lookup plan: a repeated span is drafted when its band pays, priced against
+     try std.testing.expectEqual(@as(usize, 0), (try pl.window(&r2, 100, true, &.{})).len);
+     try std.testing.expect(r2.kind == .dspark);
+ }
++
++test "lookup plan: OpenAI prediction beats stale prompt text, halts at sentinel, and ramps to 31 drafts" {
++    const gpa = std.testing.allocator;
++    var base: [16]f64 = undefined;
++    for (&base, 0..) |*v, i| v.* = 40.0 + 1.5 * @as(f64, @floatFromInt(i));
++    const ext = try hybrid_spark.concaveVerifyTable(gpa, &base, 32);
++    defer gpa.free(ext);
++    const c: costs_mod.Costs = .{ .verify = ext, .draft = 5.6 };
++    const pl = Planner.init(.{ .plan = true, .copy_drafter = true, .max_rows = 32 }, &c, true);
++    var pred: [40]u32 = undefined;
++    for (&pred, 0..) |*t, i| t.* = @intCast(500 + i);
++    // Prompt carries the same 4-token anchor [500..503] followed by STALE old tokens [900..935].
++    var prompt: [44]u32 = undefined;
++    prompt[0..4].* = .{ 500, 501, 502, 503 };
++    for (prompt[4..40], 0..) |*t, i| t.* = @intCast(900 + i);
++    prompt[40..44].* = .{ 500, 501, 502, 503 };
++    var r = try pl.startWithPrediction(gpa, &prompt, &pred);
++    defer r.deinit();
++    const ds1 = try pl.window(&r, 100, true, &.{});
++    try std.testing.expect(r.kind == .lookup);
++    try std.testing.expectEqual(@as(usize, 15), ds1.len);
++    try std.testing.expectEqual(@as(u32, 504), ds1[0]); // copied from prediction, not stale 900!
++    // Accept all 15 drafts -> doubled ramps straight to 31 drafts on a 32-row table, stopping cleanly before sentinel.
++    try pl.observe(&r, 1 + ds1.len, ds1.len, pred[4..19]);
++    try std.testing.expect(r.doubled);
++    const ds2 = try pl.window(&r, 100, true, &.{});
++    try std.testing.expect(r.kind == .lookup);
++    try std.testing.expectEqual(@as(usize, 21), ds2.len); // pred[19..40] = 21 tokens, halts at sentinel
++    try std.testing.expectEqual(@as(u32, 519), ds2[0]);
++    try std.testing.expectEqual(@as(u32, 539), ds2[ds2.len - 1]);
++}
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 2e616270..93d67332 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 95, 51, 34, 51 }, counts);
++    try t.expectEqual([4]usize{ 98, 53, 34, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 1c166762..bec2f9d2 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -208,12 +208,15 @@ pub const Served = struct {
+         } else std.log.info("dsv41 rounds: whole prompts at admission (TF_DSV41_PREFILL_PIECES=1: the reference server's pieces between decode rounds)", .{});
+         logStartup(m, if (s.sched) |sh| sh.p.s.floor != null else false);
+         s.lookup = null;
+-        const ls = try lookup.Settings.fromEnv();
++        var ls = try lookup.Settings.fromEnv();
++        if (s.x.policy.depth.set.hybrid.enabled and startupEnv("TF_DSV41_MAX_ROWS") == null) {
++            ls.max_rows = @intCast(s.x.policy.depth.set.hybrid.max_rows);
++        }
+         if (ls.plan) {
+             const pl = try gpa.create(lookup.Planner);
+             pl.* = lookup.Planner.init(ls, &s.x.policy.depth.costs, m.pass != null);
+             s.lookup = pl;
+-            s.host.proposers = .{ .ctx = pl, .make = makeLookup, .free = freeLookup };
++            s.host.proposers = .{ .ctx = pl, .make = makeLookup, .make_with_drafts = makeLookupWithDrafts, .free = freeLookup };
+             std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (ls.lookup) "" else ", lookup off" });
+         }
+         try s.host.start();
+@@ -258,10 +261,14 @@ pub const Served = struct {
+     }
+ 
+     fn makeLookup(ctx: *anyopaque, gpa: Allocator, prompt: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer {
++        return makeLookupWithDrafts(ctx, gpa, prompt, eos, &.{});
++    }
++
++    fn makeLookupWithDrafts(ctx: *anyopaque, gpa: Allocator, prompt: []const u32, eos: []const u32, draft_token_ids: []const u32) anyerror!lanes.proposer.Proposer {
+         const pl: *const lookup.Planner = @ptrCast(@alignCast(ctx));
+         const x = try gpa.create(lookup.Proposer);
+         errdefer gpa.destroy(x);
+-        x.* = try lookup.Proposer.init(pl, gpa, prompt, eos);
++        x.* = try lookup.Proposer.initWithPrediction(pl, gpa, prompt, eos, draft_token_ids);
+         return x.proposer();
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/serve_lanes.zig b/zig/src/families/deepseek_v41/serve_lanes.zig
+index 15fdcbe8..d5dbc5b2 100644
+--- a/zig/src/families/deepseek_v41/serve_lanes.zig
++++ b/zig/src/families/deepseek_v41/serve_lanes.zig
+@@ -166,7 +166,8 @@ pub const Served = struct {
+         const trees = if (dspark_on) backend.trees orelse try tree.Settings.fromEnv() else tree.Settings{};
+         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = backend.shape, .slots = backend.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettingsFor(&calib_env.env, backend.shape.block), .spec = if (dspark_on) try spec.Settings.fromEnvOr2(backend.spec_default, backend.spec_nucleus_default) else .{}, .plain_streams_default = 3, .steps = backend.steps, .step_rows = backend.prefill_step });
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+-        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), 16, 15);
++        const slot_cap: u32 = if (s.x.policy.depth.set.hybrid.enabled) @intCast(s.x.policy.depth.set.hybrid.max_rows) else 16;
++        s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), slot_cap, slot_cap - 1);
+         s.x.policy.depth.forward_rows = backend.forward_rows;
+         // drafts sized from cost tables, not the wall clock, so HTTP == CLI replay (TF_DSV41_DRAFT_TIMED=1: measured)
+         s.cfg.timed = try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TIMED", false);
+@@ -192,12 +193,15 @@ pub const Served = struct {
+         // TF_DSV41_PREFILL_PIECES=1: the batcher plans the rounds; served shape only, same setting on every rank
+         if (backend.rounds) |rounds| try rounds(backend.ptr, gpa, io, &s.host);
+         s.lookup = null;
+-        const ls = try lookup.Settings.fromEnv();
++        var ls = try lookup.Settings.fromEnv();
++        if (s.x.policy.depth.set.hybrid.enabled and @import("sys").environment.Process.get(.{}, "TF_DSV41_MAX_ROWS") == null) {
++            ls.max_rows = @intCast(s.x.policy.depth.set.hybrid.max_rows);
++        }
+         if (ls.plan) {
+             const pl = try gpa.create(lookup.Planner);
+             pl.* = lookup.Planner.init(ls, &s.x.policy.depth.costs, dspark_on);
+             s.lookup = pl;
+-            s.host.proposers = .{ .ctx = pl, .make = makeLookup, .free = freeLookup };
++            s.host.proposers = .{ .ctx = pl, .make = makeLookup, .make_with_drafts = makeLookupWithDrafts, .free = freeLookup };
+             std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (ls.lookup) "" else ", lookup off" });
+         }
+         try s.host.start();
+@@ -210,10 +214,14 @@ pub const Served = struct {
+     }
+ 
+     fn makeLookup(ctx: *anyopaque, gpa: Allocator, prompt: []const u32, eos: []const u32) anyerror!lanes.proposer.Proposer {
++        return makeLookupWithDrafts(ctx, gpa, prompt, eos, &.{});
++    }
++
++    fn makeLookupWithDrafts(ctx: *anyopaque, gpa: Allocator, prompt: []const u32, eos: []const u32, draft_token_ids: []const u32) anyerror!lanes.proposer.Proposer {
+         const pl: *const lookup.Planner = @ptrCast(@alignCast(ctx));
+         const x = try gpa.create(lookup.Proposer);
+         errdefer gpa.destroy(x);
+-        x.* = try lookup.Proposer.init(pl, gpa, prompt, eos);
++        x.* = try lookup.Proposer.initWithPrediction(pl, gpa, prompt, eos, draft_token_ids);
+         return x.proposer();
+     }
+ 
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 25034b74..e7ef7171 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -8,6 +8,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_LOOKUP", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case); blank turns lookup drafts off" },
+     .{ .name = "TF_DSV41_LOOKUP_PLAN", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case)" },
+     .{ .name = "TF_DSV41_COPY_DRAFTER", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_COPY_FIRST", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_PREDICTION", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_PREDICTION_MAX", .scope = .dsv41, .kind = .u32, .min = 1, .max = 65536, .forms = "a whole count 1..65536 (default 16384)" },
+     .{ .name = "TF_DSV41_GM_V3", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_OWN_PREFILL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 832443ae..67bbdf7e 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -379,7 +379,9 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+     const draft_field = f.get("draft");
+     const drafts = srv.config.use_drafts and !(draft_field != null and draft_field.? == .bool and !draft_field.?.bool);
+     // checked whether or not this request drafts, so a malformed list is refused the same way either way
+-    const draft_ids = try @import("replay_tokens.zig").parse(cx, f, @intCast(srv.text.vocabSize()));
++    const explicit_draft_ids = try @import("replay_tokens.zig").parse(cx, f, @intCast(srv.text.vocabSize()));
++    const pred_draft_ids = try @import("replay_tokens.zig").parsePrediction(cx, f, srv.text);
++    const draft_ids = if (explicit_draft_ids.len > 0) explicit_draft_ids else pred_draft_ids;
+     var request: api.Request = .{
+         .prompt = rendered.ids,
+         .max_tokens = @intCast(@min(limit, std.math.maxInt(u32))),
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index afc4112b..61837c1b 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -127,7 +127,7 @@ pub const Plan = struct {
+ /// The body's sampling and grammar fields: the first fields the chat route renders and samples with.
+ pub fn copiedFields(cx: *Cx, body: Value) errors.Refused!*json.Object {
+     const sampling = try json.newObject(cx.a);
+-    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "priority", "model", "draft", "draft_token_ids", "kv_transfer_params", "thinking_budget", "ignore_eos", "return_token_ids", "return_progress", "stop", "grammar_budget", "deadline_s" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
++    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "priority", "model", "draft", "draft_token_ids", "prediction", "kv_transfer_params", "thinking_budget", "ignore_eos", "return_token_ids", "return_progress", "stop", "grammar_budget", "deadline_s" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
+     return sampling;
+ }
+ 
+diff --git a/zig/src/server/replay_tokens.zig b/zig/src/server/replay_tokens.zig
+index ef96a9a3..02b87248 100644
+--- a/zig/src/server/replay_tokens.zig
++++ b/zig/src/server/replay_tokens.zig
+@@ -1,6 +1,9 @@
+ const std = @import("std");
+ const json = @import("json");
+ const errors = @import("errors.zig");
++const model_text = @import("model_text.zig");
++
++pub const default_prediction_max: u32 = 16384;
+ 
+ pub fn parse(cx: *errors.Cx, fields: json.Value, vocab: u32) errors.Refused![]const u32 {
+     const ids = fields.get("draft_token_ids") orelse return &.{};
+@@ -15,6 +18,45 @@ pub fn parse(cx: *errors.Cx, fields: json.Value, vocab: u32) errors.Refused![]co
+     return out;
+ }
+ 
++/// Extract text from OpenAI Chat Completions `prediction`: `{"type":"content","content": string | [{"type":"text","text":...}]}`.
++pub fn extractPredictionText(cx: *errors.Cx, fields: json.Value) errors.Refused!?[]const u8 {
++    const pred = fields.get("prediction") orelse return null;
++    if (pred == .null) return null;
++    if (pred != .object) return cx.refuse("prediction must be an object");
++    const kind = pred.get("type") orelse return cx.refuse("prediction.type must be 'content'");
++    if (kind != .string or !std.mem.eql(u8, kind.string, "content")) return cx.refuse("prediction.type must be 'content'");
++    const content = pred.get("content") orelse return cx.refuse("prediction.content is required");
++    switch (content) {
++        .string => |s| return if (s.len > 0) s else null,
++        .array => |parts| {
++            var buf: std.ArrayList(u8) = .empty;
++            for (parts) |part| {
++                if (part != .object) return cx.refuse("prediction.content parts must be objects");
++                const pt = part.get("type") orelse return cx.refuse("prediction.content part.type must be 'text'");
++                if (pt != .string or !std.mem.eql(u8, pt.string, "text")) return cx.refuse("prediction.content part.type must be 'text'");
++                const txt = part.get("text") orelse return cx.refuse("prediction.content part.text must be a string");
++                if (txt != .string) return cx.refuse("prediction.content part.text must be a string");
++                try buf.appendSlice(cx.a, txt.string);
++            }
++            return if (buf.items.len > 0) buf.items else null;
++        },
++        else => return cx.refuse("prediction.content must be a string or an array of text parts"),
++    }
++}
++
++/// Parse and tokenize OpenAI `prediction` (controlled by TF_DSV41_PREDICTION, capped at TF_DSV41_PREDICTION_MAX).
++pub fn parsePrediction(cx: *errors.Cx, fields: json.Value, text: model_text.Text) errors.Refused![]const u32 {
++    const enabled = @import("sys").environment.read(bool, "TF_DSV41_PREDICTION", true) catch true;
++    const raw = (try extractPredictionText(cx, fields)) orelse return &.{};
++    if (!enabled) return &.{};
++    const max_tokens = @import("sys").environment.read(u32, "TF_DSV41_PREDICTION_MAX", default_prediction_max) catch default_prediction_max;
++    const ids = text.encodePlain(cx.a, raw) catch |err| switch (err) {
++        error.OutOfMemory => return error.OutOfMemory,
++        error.Template => return cx.refuse("prediction.content could not be tokenized"),
++    };
++    return ids[0..@min(ids.len, @as(usize, max_tokens))];
++}
++
+ pub fn counters(a: std.mem.Allocator, spec: *json.Object, stats: @import("engine_api").Stats) !void {
+     const counts = stats.replay orelse return;
+     const obj = try json.newObject(a);
+@@ -22,3 +64,17 @@ pub fn counters(a: std.mem.Allocator, spec: *json.Object, stats: @import("engine
+     try obj.put(a, "kept", try json.intValue(a, counts.kept));
+     try spec.put(a, "replay", .{ .object = obj });
+ }
++
++test "prediction: extracts string and text-part arrays and refuses malformed payloads" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    var cx: errors.Cx = .{ .a = arena.allocator() };
++    const s = (try json.parse(cx.a, "{\"prediction\":{\"type\":\"content\",\"content\":\"hello world\"}}")).ok;
++    try std.testing.expectEqualStrings("hello world", (try extractPredictionText(&cx, s)).?);
++    const parts = (try json.parse(cx.a, "{\"prediction\":{\"type\":\"content\",\"content\":[{\"type\":\"text\",\"text\":\"foo \"},{\"type\":\"text\",\"text\":\"bar\"}]}}")).ok;
++    try std.testing.expectEqualStrings("foo bar", (try extractPredictionText(&cx, parts)).?);
++    const empty = (try json.parse(cx.a, "{\"prediction\":null}")).ok;
++    try std.testing.expect((try extractPredictionText(&cx, empty)) == null);
++    const bad = (try json.parse(cx.a, "{\"prediction\":{\"type\":\"other\",\"content\":\"x\"}}")).ok;
++    try std.testing.expectError(error.Refused, extractPredictionText(&cx, bad));
++}
+-- 
+2.56.1
+
