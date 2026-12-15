@@ -174,6 +174,7 @@ if [[ "${RANK}" == "0" ]]; then
     --context "${TF_DSV41_CONTEXT:-1048576}"
     --name "${MODEL_NAME:-DeepSeek-V4.1-Flash-1214}"
     --max-tokens "${MAX_TOKENS:-32768}"
+    --top-p "${TOP_P:-0.95}"
   )
   if [[ "${TF_DSV41_THINKING:-1}" == "0" ]]; then
     args+=(--no-thinking)

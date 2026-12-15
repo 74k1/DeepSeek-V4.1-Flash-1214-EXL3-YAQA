@@ -186,7 +186,7 @@ class TestLocalPipeline(unittest.TestCase):
             "stack=67108864",
         ):
             self.assertIn(flag, tokens, f"missing {flag}")
-        for substr in ("seccomp-io-uring.json", "--reasoning-effort high", "tf-dsv41 follow"):
+        for substr in ("seccomp-io-uring.json", "--top-p 0.95", "--reasoning-effort high", "tf-dsv41 follow"):
             self.assertIn(substr, combined, f"missing {substr}")
         self.assertNotIn("TENSORFOLD_REPO=", combined)
         for single in ("TF_TP_RANK=", "TF_TP_MASTER=", "TF_TP_ROCE_HCA=", "TF_COMM_BACKEND="):

@@ -84,6 +84,8 @@ services:
       - "${MODEL_NAME:-DeepSeek-V4.1-Flash-1214}"
       - --max-tokens
       - "${MAX_TOKENS:-32768}"
+      - --top-p
+      - "${TOP_P:-0.95}"
       - --reasoning-effort
       - "${REASONING_EFFORT:-high}"
     healthcheck:
