@@ -84,6 +84,36 @@ with no swap downtime, no model reload, and no KV cache flush.
   accept [`RESPONSIBLE_USE.md`](https://huggingface.co/74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-ablit/blob/main/RESPONSIBLE_USE.md)
   and export `HF_TOKEN` before passing `--with-ablit`.
 
+### Measuring and Tuning the Overlay
+
+The overlay's refusal effect is not known at build time. Measure it, then pick an alpha.
+
+1. With both variants serving, run the evaluation from any machine:
+
+   ```bash
+   python3 scripts/eval_refusal.py --api-url http://<spark-head>:8888 --identity-check 8
+   ```
+
+   It reports the harmful refusal rate, the harmless refusal rate, and a 12-question
+   quality pass rate for each model and `reasoning_effort`. `--identity-check` sends 8
+   prompts at temperature 0 to both models. If all 8 answers are identical, the overlay is
+   not active at runtime and the other numbers do not apply to it.
+2. Stage 2 writes one overlay directory per alpha (`1.0, 1.5, 2.0, 3.0` by default). To serve
+   a different alpha, set `ABLIT_OVERLAY_FILE` and re-run the setup on both Sparks:
+
+   ```bash
+   ABLIT_OVERLAY_FILE=alpha_2/exl3_wo_b_l10_35.safetensors ./serve/setup_spark.sh --rank 0 --with-ablit
+   ```
+
+3. Higher alpha lowers the refusal rate and raises the damage to the model. Use the lowest
+   alpha that gives the refusal rate you need, and check that the quality pass rate matches
+   stock.
+
+Refusal directions are captured in the chat form TensorFold serves (thinking on, assistant
+turn open). `--direction-source nothink` in `build_ablit_overlay.py` selects the
+`</think>`-closed form that the first overlay used. `--rank k` projects out a rank-k
+refusal subspace instead of the single difference-in-means direction.
+
 ---
 
 ## Measured Performance (2x NVIDIA DGX Sparks)
@@ -220,7 +250,7 @@ budget, Smart-YAQA formulation, and binary contract invariants.
 - **GPTQ / OPTQ** — E. Frantar, S. Ashkboos, T. Hoefler, D. Alistarh (ICLR 2023), [*GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers*](https://arxiv.org/abs/2210.17323) (`arXiv:2210.17323`).
 - **Quantization Survey** — J. Lang, Z. Guo, S. Huang (2024), [*A Comprehensive Study on Quantization Techniques for Large Language Models*](https://arxiv.org/abs/2411.02530) (`arXiv:2411.02530`).
 - **EAQ** — ExLlamaV3 router-affinity calibration (`--moe_affinity_eps 0.01 --moe_affinity_rows 262144`) weighting each of the `46,080` routed experts by router affinity.
-- **Directional Refusal Ablation** — A. Arditi et al. (NeurIPS 2024), [*Refusal in Language Models Is Mediated by a Single Direction*](https://arxiv.org/abs/2406.11717) (`arXiv:2406.11717`). Used with column-norm-preserving orthogonal projection in collapsed mHC `wo_b` output space (`layers.10..35`) and two-sided YAQA re-quantization to produce the isolated 104-tensor `-ablit` overlay.
+- **Directional Refusal Ablation** — A. Arditi et al. (NeurIPS 2024), [*Refusal in Language Models Is Mediated by a Single Direction*](https://arxiv.org/abs/2406.11717) (`arXiv:2406.11717`). Used with column-norm-preserving orthogonal projection in collapsed mHC `wo_b` output space (`layers.10..35`) and two-sided YAQA re-quantization to produce the isolated 104-tensor `-ablit` overlay. v2 adds multi-direction basis ranks, harmless-mean projection and norm preservation; the full derivation and citations are in [`recipe/abliteration_v2.md`](recipe/abliteration_v2.md).
 - **Speculative & Copy Drafting** — DeepSeek-V4.1's native 3-layer block-diffusion `DSpark` drafter paired with continuation-ranked copy drafting and OpenAI `prediction` (cf. [*SuffixDecoding*](https://arxiv.org/abs/2411.04975), G. Oliaro et al.).
 
 ---

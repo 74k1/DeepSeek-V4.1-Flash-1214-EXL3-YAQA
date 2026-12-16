@@ -423,7 +423,7 @@ def main() -> None:
     pa.add_argument("--disk-gb", type=int, default=1800)
     pa.add_argument("--label", default="dsq-1214-yaqa-auto")
     pa.add_argument("--auto-destroy", action=argparse.BooleanOptionalAction, default=True)
-    pa.add_argument("--stage", choices=("all", "stage1", "stage2"), default="all")
+    pa.add_argument("--stage", choices=("all", "stage1", "stage2", "ablit"), default="all")
     pa.add_argument("--yaqa-rows", type=int, default=250)
     pa.set_defaults(fn=cmd_launch_autonomous)
 

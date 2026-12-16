@@ -67,6 +67,7 @@ fi
 YAQA_ROWS="${DSQ_YAQA_ROWS:-250}"
 echo "=== [Stage 1] Running TP=${NGPUS:-auto} Smart-YAQA (${YAQA_ROWS} rows) + 1214 Abliteration collector ==="
 NGPUS=$(nvidia-smi -L | wc -l)
+ABLIT_CORPUS="${ABLIT_CORPUS:-${DSQ_DIR}/recipe/ablit_corpus_v2.json}"
 python3 -m torch.distributed.run --standalone --nproc-per-node="${NGPUS}" \
   "${DSQ_DIR}/scripts/collect_yaqa_dsv41.py" \
   --model-dir "${BASE_DIR}" \
@@ -74,7 +75,8 @@ python3 -m torch.distributed.run --standalone --nproc-per-node="${NGPUS}" \
   --out-dir "${HESS_DIR}" \
   --rows "${YAQA_ROWS}" \
   --cols 2048 \
-  --tf32
+  --tf32 \
+  --ablit-corpus "${ABLIT_CORPUS}"
 
 echo "=== [Stage 1] Generating YAQA-guided 2.86 bpw Hybrid recipe ==="
 python3 "${DSQ_DIR}/scripts/make_recipe.py" \
