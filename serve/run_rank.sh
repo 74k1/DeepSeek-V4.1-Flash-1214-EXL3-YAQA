@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Launch DeepSeek-V4.1-Flash-1214 (Smart-YAQA EXL3) via Docker on 2x DGX Sparks.
 #
-# Uses the unified vanilla ashhart/TensorFold @ 0d6f7697 + 8-patch engine
-# (serve/env.spark.example). Supports concurrent Stock + -Ablit serving in one
-# rank pair when ABLIT_MODEL_DIR is set.
+# Uses the unified vanilla ashhart/TensorFold @ 0d6f7697 + 11-patch engine
+# (serve/env.spark.example), including native CUDA vision (patch 09) and
+# concurrent streaming smoothness & stability fixes (patches 10-11). Supports
+# concurrent Stock + -Ablit serving in one rank pair when ABLIT_MODEL_DIR is set.
 #
 # Usage:
 #   ./serve/run_rank.sh 1                 # on worker (rank 1)
@@ -80,13 +81,17 @@ fi
 
 # Collect engine/fabric env vars cleanly (deduplicated; rank-specific TF_TP_* set below).
 envs=()
+run_envs=()
 while IFS='=' read -r key value; do
   case "${key}" in
-    TF_DSV41_THINKING|TF_TP_WORLD|TF_TP_RANK|TF_TP_DEVICE|TF_TP_MASTER|TF_TP_PORT|TF_TP_ROCE_HCA|TF_TP_KERNEL_IMAGE|TF_DSV41_ABLIT_PACK|TF_RANK_SECRET_FILE|TF_COMM_BACKEND)
+    TF_DSV41_THINKING|TF_DSV41_VISION_MAX_IMAGES|TF_DSV41_VISION_IMAGE_TOKENS|TF_DSV41_VISION_IMAGE_CACHE_MIB|TF_TP_WORLD|TF_TP_RANK|TF_TP_DEVICE|TF_TP_MASTER|TF_TP_PORT|TF_TP_ROCE_HCA|TF_TP_KERNEL_IMAGE|TF_DSV41_ABLIT_PACK|TF_RANK_SECRET_FILE|TF_COMM_BACKEND)
       continue
       ;;
     TF_DSV41_*|TF_TP_*|NCCL_*|TF_EXPERIMENTAL|TENSORFOLD_TOOL_GRAMMAR|TF_DRAIN_S|TF_SSE_KEEPALIVE_S|HF_HUB_OFFLINE)
       envs+=(-e "${key}=${value}")
+      ;;
+    TF_CUDA_CARVEOUT*|TF_DRM_CARD|TF_SSE_PACE)
+      run_envs+=(-e "${key}=${value}")
       ;;
   esac
 done < <(env | LC_ALL=C sort)
@@ -141,7 +146,14 @@ if [[ -n "${RANK_SECRET_FILE}" && ( "${MODE}" == "--dry-run" || -s "${RANK_SECRE
   args+=(-v "${RANK_SECRET_FILE}:/run/secrets/rank-secret:ro" -e TF_RANK_SECRET_FILE=/run/secrets/rank-secret)
 fi
 
-args+=("${envs[@]}")
+args+=("${envs[@]}" "${run_envs[@]}")
+
+if [[ "${TF_CUDA_CARVEOUT:-0}" == "1" && "${TF_CUDA_CARVEOUT_SOURCE:-drm}" == "drm" ]]; then
+  drm_card="${TF_DRM_CARD:-/dev/dri/card0}"
+  if [[ "${MODE}" == "--dry-run" || -e "${drm_card}" ]]; then
+    args+=(--device "${drm_card}")
+  fi
+fi
 
 if [[ -n "${ABLIT_MODEL_DIR:-}" ]]; then
   if [[ "${MODE}" != "--dry-run" ]]; then
@@ -180,6 +192,14 @@ if [[ "${RANK}" == "0" ]]; then
     args+=(--no-thinking)
   elif [[ -n "${REASONING_EFFORT:-}" ]]; then
     args+=(--reasoning-effort "${REASONING_EFFORT}")
+  fi
+  if [[ "${TF_DSV41_IMAGES:-0}" == "native" ]]; then
+    args+=(
+      --vision
+      --vision-max-images "${TF_DSV41_VISION_MAX_IMAGES:-16}"
+      --vision-image-tokens "${TF_DSV41_VISION_IMAGE_TOKENS:-4096}"
+      --vision-image-cache-mib "${TF_DSV41_VISION_IMAGE_CACHE_MIB:-512}"
+    )
   fi
 else
   args+=("${FOLLOWER_BIN}" follow /model /assets)

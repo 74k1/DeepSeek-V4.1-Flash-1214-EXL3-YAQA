@@ -1,0 +1,59 @@
+DeepSeek-V4.1-Flash-1214-EXL3-YAQA
+Copyright 2026 74k1
+
+This repository's own scripts, quantization pipeline, abliteration tooling,
+engine patches, and documentation are licensed under the Apache License,
+Version 2.0 (see LICENSE). If you redistribute this project or a modified
+version of it, keep this NOTICE file and state what you changed (Apache-2.0,
+Section 4).
+
+The published quantized model weights and overlays on Hugging Face
+(74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA,
+74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-ablit, and
+74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-hessians) are derived from
+deepseek-ai/DeepSeek-V4.1-Flash-1214 and remain under the MIT License.
+
+This project builds on and adapts third-party work that keeps its own license:
+
+TensorFold
+  https://github.com/ashhart/TensorFold (pinned at commit 0d6f7697)
+  Copyright 2026 TensorFold contributors. Apache License, Version 2.0.
+  TensorFold's NOTICE reads:
+    "TensorFold
+     Copyright 2026 TensorFold contributors
+     https://github.com/ashhart/TensorFold"
+  Engine patches in patches/tensorfold/ modify and quote diff context from
+  TensorFold under Apache-2.0. Patch 11 also incorporates upstream TensorFold
+  fixes (#9460, #8461, #8507; contributors npushkarev, Maciej Kowalik
+  / koniaik, and laidick).
+
+deepseek-v41-tensorfold-spark
+  https://github.com/jayleaton/deepseek-v41-tensorfold-spark
+  Copyright 2026 Jay Leaton (https://x.com/jayleaton).
+  Apache License, Version 2.0.
+  patches/tensorfold/09-cuda-vision-tower.patch ports and adapts the native
+  CUDA BF16 vision tower, 3x3 aligner, cuBLAS/cuBLASLt wrapper, CUDA vision
+  kernels, and image-row forward hooks onto vanilla TensorFold @ 0d6f7697,
+  wiring them into TensorFold's OpenAI/Anthropic server pipeline.
+
+DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+  https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+  Copyright 2026 MiaAI-Lab.
+  Apache License, Version 2.0.
+  patches/tensorfold/10-concurrent-streaming-smoothness.patch and
+  patches/tensorfold/11-stability-mhc-cache-roce-and-tools.patch port and
+  adapt MiaAI-Lab's v1.4 and v1.4.1 patch series (0077-0080 and 0083-0086)
+  onto vanilla TensorFold @ 0d6f7697 + patches 01-09.
+
+DeepSeek-V4.1-Flash-1214
+  https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
+  Copyright (c) 2023-2026 DeepSeek. MIT License.
+
+ExLlamaV3 (EXL3 quantization format and mul1 codebook)
+  https://github.com/turboderp-org/exllamav3
+  Written by turboderp. MIT License.
+
+Smart-YAQA Hessian-weighted allocation and methods
+  Inspired by drowzeys (Hessian-weighted per-layer EXL3 allocation) and
+  Tseng et al. (YAQA). Abliteration methodology builds on Arditi et al.
+  (2024) and Grimjim (norm-preserving projected abliteration).

@@ -3,7 +3,7 @@
 #   1. Clone & patch upstream turboderp-org/exllamav3 (+ build CUDA ext for sm_120)
 #   2. Run Smart-YAQA + Selective w2 Two-Sided + EAQ (-mae 0.01) EXL3 conversion across all GPUs
 #   3. Build matching 1214 104-tensor wo_b abliteration overlay (layers 10..35 @ 5 bpw)
-#   4. Verify every TensorFold fa8853a0 invariant + smoke test + write SHA256SUMS
+#   4. Verify every TensorFold Zig invariant + smoke test + write SHA256SUMS
 #   5. Upload stock pack + ablit overlay to your target HF repos (${HF_TARGET_REPO}, ${HF_ABLIT_REPO})
 set -euo pipefail
 
@@ -214,7 +214,7 @@ if [ ! -f "${OUT_DIR}/model.safetensors.index.json" ]; then
   exit 1
 fi
 
-echo "=== [Stage 2] Verifying stock pack against TensorFold fa8853a0 binary invariants ==="
+echo "=== [Stage 2] Verifying stock pack against TensorFold Zig binary invariants ==="
 cp "${RECIPE_YAML}" "${OUT_DIR}/recipe_1214_yaqa_2.86bpw.yaml"
 cp "${HESS_DIR}/layer_sensitivity.json" "${OUT_DIR}/layer_sensitivity.json"
 
@@ -225,7 +225,7 @@ python3 "${DSQ_DIR}/scripts/verify_pack.py" \
 export ABLIT_DIR="${WORKSPACE}/ds41-1214-ablit"
 mkdir -p "${ABLIT_DIR}"
 
-echo "=== [Stage 2] Building 1214 wo_b abliteration overlay (layers 10..35, 104 tensors) ==="
+echo "=== [Stage 2] Building 1214 wo_b abliteration overlays (layers 10..35, 104 tensors each, ranks ${ABLIT_RANKS:-1,4}, alphas ${ABLIT_ALPHAS:-1.0,1.5,2.0}) ==="
 python3 "${DSQ_DIR}/scripts/build_ablit_overlay.py" \
   --base-dir "${BASE_DIR}" \
   --hess-dir "${HESS_DIR}" \
@@ -234,8 +234,10 @@ python3 "${DSQ_DIR}/scripts/build_ablit_overlay.py" \
   --out-dir "${ABLIT_DIR}" \
   --stock-dir "${OUT_DIR}" \
   --bpw 5 \
-  --alpha 1.0 \
-  --direction-mode per-layer \
+  --alphas "${ABLIT_ALPHAS:-1.0,1.5,2.0}" \
+  --ranks "${ABLIT_RANKS:-1,4}" \
+  --direction-source "${ABLIT_DIRECTION_SOURCE:-thinking}" \
+  --projected \
   --device 0
 
 echo "=== [Stage 2] Uploading PURE STOCK pack to ${HF_TARGET_REPO} ==="
@@ -273,7 +275,7 @@ for attempt in range(1, 4):
             repo_id=ablit_repo,
             repo_type="model",
             folder_path=os.environ["ABLIT_DIR"],
-            commit_message="Upload DeepSeek-V4.1-Flash-1214 104-tensor wo_b abliteration overlay",
+            commit_message="Upload DeepSeek-V4.1-Flash-1214 wo_b abliteration overlays (one directory per alpha)",
         )
         print(f"Uploaded separate 104-tensor ablit overlay to {ablit_repo} in {time.time()-t0:.1f}s", flush=True)
         break

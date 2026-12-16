@@ -1,9 +1,9 @@
 # TensorFold Patch Series (`ashhart/TensorFold @ 0d6f7697`)
 
-This directory contains the complete, self-contained 8-patch series applied
+This directory contains the complete, self-contained 11-patch series (Apache-2.0;
+see [`../../LICENSE`](../../LICENSE) and [`../../NOTICE`](../../NOTICE)) applied
 directly to vanilla [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold)
-at commit `0d6f769775afd2e66896eb1081b59c7a1318155c`. It has no dependency on
-external fork patch series.
+at commit `0d6f769775afd2e66896eb1081b59c7a1318155c`.
 
 ## Patch Index
 
@@ -17,6 +17,9 @@ external fork patch series.
 | 06 | `06-copy-first-and-openai-prediction.patch` | `TF_DSV41_COPY_FIRST=1` (skip DSpark pass on priced copy hits) and OpenAI `prediction` sentinel seeding (`TF_DSV41_PREDICTION=1`). |
 | 07 | `07-engram-uring-cq-bound.patch` | Bounds `io_uring` in-flight reads to CQ ring capacity (`g.cq.cqes.len`) to prevent CQ overflow and `-EBADR` drops during repeated 32K prefill sweeps; includes host regression test. |
 | 08 | `08-models-reasoning-metadata.patch` | Exposes DeepSeek-V4.1's four distinct thinking modes (`["none", "low", "high", "max"]`, `default_effort: "high"`), zero self-hosted `pricing`, and capability-derived `supported_parameters` in `/v1/models` while keeping request-side alias compatibility (`minimal`/`medium`/`xhigh`). |
+| 09 | `09-cuda-vision-tower.patch` | Native CUDA BF16 vision tower, 3x3 aligner, cuBLASLt/cuBLAS wrapper, vision CUDA kernels, OpenAI/Anthropic server image wiring (`TF_DSV41_IMAGES=native`, `TF_DSV41_BIAS_VL=1`, `--vision`), and `block_prefill_emit.planRuns` multi-segment workspace fix (`w.mpos64` under `image_rows=-1`). Ported from **[Jay Leaton (`jayleaton/deepseek-v41-tensorfold-spark`)](https://github.com/jayleaton/deepseek-v41-tensorfold-spark)**. |
+| 10 | `10-concurrent-streaming-smoothness.patch` | Adaptive prefill chunking while decoders are active (`TF_DSV41_PREFILL_DECODE_ROWS=512`), decode-turn admission fairness, `TCP_NODELAY`, and bounded adaptive SSE pacer (`TF_SSE_PACE=1`, `<=35 ms` hold). Ported from **[MiaAI-Lab (`DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks` v1.4)](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)**. |
+| 11 | `11-stability-mhc-cache-roce-and-tools.patch` | CED prefill deferred mHC stream join (`moe.awaitCoefs`), bounded host program caches (`TF_DSV41_PROGRAMS_MAX=1024`), RoCE boot agreement verdict + bounded send-ring `reapWait` + supervisor failure propagation, Anthropic `thinking.type="enabled"` default budget, and withholding unparseable cut tool calls on `max_tokens`. Ported from **[MiaAI-Lab (`v1.4.1`)](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)** and upstream TensorFold contributors (`#9460`, `#8461`, `#8507`; `npushkarev`, `koniaik`, `laidick`). |
 
 ## How Concurrent Stock + `-Ablit` Works (`02-concurrent-variants.patch`)
 
@@ -48,8 +51,8 @@ git clone https://github.com/ashhart/TensorFold.git tensorfold-src
 cd tensorfold-src
 git checkout 0d6f769775afd2e66896eb1081b59c7a1318155c
 
-# 2. Apply the 8-patch series in order
-for p in /path/to/repo/patches/tensorfold/0*.patch; do
+# 2. Apply the 11-patch series in order
+for p in /path/to/repo/patches/tensorfold/[0-9][0-9]-*.patch; do
   patch -p1 --batch --forward < "$p"
 done
 
@@ -101,5 +104,5 @@ Installed artifacts under `./out/`:
 From the repository root on a DGX Spark (ARM64):
 
 ```sh
-docker build -f serve/Dockerfile -t deepseek-1214-tensorfold:0d6f7697-p8 .
+docker build -f serve/Dockerfile -t deepseek-1214-tensorfold:0d6f7697-p11 .
 ```

@@ -2,7 +2,7 @@
 
 Document:    DSQ-1214-SPEC
 Target:      deepseek-ai/DeepSeek-V4.1-Flash-1214
-Runtime:     ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c + patches/tensorfold/01..08
+Runtime:     ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c + patches/tensorfold/01..11
 Hardware:    2x NVIDIA DGX Spark (GB10, sm_121, 128 GiB unified RAM each, CX-7 RoCEv2)
 
 ------------------------------------------------------------------------
@@ -30,8 +30,8 @@ weights, Hessians, or Engram tables.
   +----------------------------------------------------------------------------+
   |  Published Hugging Face Artifacts                                          |
   |                                                                            |
-  |  [A] 74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA          @ e7cac926 (public)  |
-  |  [B] 74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-ablit    @ 25b58b4f (gated)   |
+  |  [A] 74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA          @ aeb14bd8 (public)  |
+  |  [B] 74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-ablit    @ 8fe7b6d2 (gated)   |
   |  [S] User-owned HF staging repo (created during reproduction runs only)    |
   +------------------------------------+---------------------------------------+
                                        |
@@ -156,19 +156,20 @@ upload against the exact invariants enforced by TensorFold Zig:
 5. Abliteration Overlay & Concurrent Serving Contract (104 Tensors)
 ------------------------------------------------------------------------
 
-Refusal directions are extracted directly from the unquantized 1214
-model across 64 contrastive prompt pairs (layers 10..35, collapsed mHC
-residual stream in exact wo_b output space). For each layer L in 10..35:
+Refusal bases are extracted from the unquantized 1214 model in thinking
+mode (layers 10..35, collapsed mHC residual stream in exact wo_b output
+space, peak d' = 7.43 at layer 25), orthogonalized against the harmless
+mean direction (`--projected`), and applied with column-norm preservation:
 
-    W_proj  = W - alpha * (r_L (r_L^T W))
+    B_proj  = orthonormalize(B - (B u) u^T),   u = mean_safe / ||mean_safe||
+    W_proj  = W - alpha * (B_proj^T (B_proj W))
     W_ablit = W_proj * (||W||_col / ||W_proj||_col)
 
 Each edited FP8 wo_b matrix is re-quantized to EXL3 5 bpw (mul1, FP16
-suh/svh) using Stage 2's calibrated wo_b H_in and Stage 1's two-sided
-wo_b H_out (measured proxy_err 0.000140..0.000511). The resulting
-overlay (`exl3_wo_b_l10_35.safetensors`, 650.67 MiB) contains exactly
-104 tensors (26 layers x {trellis, suh, svh, mul1} = 104 keys) and
-writes ABLIT_META.json with `"n_edited": 104` when grafted.
+suh/svh) using calibrated wo_b H_in and Stage 1 two-sided wo_b H_out. The
+v2 overlay repo ships 8 variants (`r1_a{1,1.5,2}`, `r4_a{1,1.5,2}`,
+`r8_a{1,1.5}`), defaulting to `r1_a2` (`rank=1, alpha=2.0`, 650.67 MiB,
+104 tensors, `ABLIT_META.json` `"n_edited": 104`).
 
 When `TF_DSV41_ABLIT_PACK` is mounted (patch 02), both `wo_b` banks stay
 resident in device memory (~650 MiB/rank combined), sharing one KV pool
@@ -182,7 +183,8 @@ device pointers without flushing KV or reloading weights from disk.
 
 One engine and one serving profile (`serve/env.spark.example`) target
 vanilla `ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c`
-with our 8 self-contained patches in `patches/tensorfold/`:
+with our 11 self-contained patches in `patches/tensorfold/` (Apache-2.0;
+see `LICENSE` and `NOTICE`):
 
   - 01: 4 KiB O_DIRECT Engram alignment + Knuth Alg-R zero-tombstone LRU.
   - 02: Concurrent stock + -Ablit serving in one rank pair.
@@ -195,14 +197,36 @@ with our 8 self-contained patches in `patches/tensorfold/`:
   - 08: /v1/models 4-mode DeepSeek-V4.1 reasoning metadata
         (["none","low","high","max"], default "high"), $0 pricing, and
         capability-derived supported_parameters.
+  - 09: Native CUDA BF16 vision tower, 3x3 aligner, cuBLASLt/cuBLAS GEMM
+        wrapper, and server wiring (`TF_DSV41_IMAGES=native`,
+        `TF_DSV41_BIAS_VL=1`, `--vision`), ported from Jay Leaton
+        (`jayleaton/deepseek-v41-tensorfold-spark`, ~0.97 GB on rank 0).
+  - 10: Concurrent streaming smoothness: adaptive prefill chunking while
+        decoders are active (`TF_DSV41_PREFILL_DECODE_ROWS=512`), decode-turn
+        admission fairness, `TCP_NODELAY`, and bounded adaptive SSE pacer
+        (`TF_SSE_PACE=1`, <=35 ms hold), ported from MiaAI-Lab (`v1.4`).
+  - 11: Stability & API fixes: CED prefill deferred mHC stream join
+        (`moe.awaitCoefs`), bounded host program caches
+        (`TF_DSV41_PROGRAMS_MAX=1024`), RoCE boot agreement verdict + bounded
+        send-ring `reapWait` + supervisor failure propagation, Anthropic
+        `thinking.type="enabled"` default budget, and withholding unparseable
+        cut tool calls on `max_tokens`, ported from MiaAI-Lab (`v1.4.1`) and
+        upstream TensorFold contributors (`#9460`, `#8461`, `#8507`).
 
 Frozen runtime settings:
   - `TF_DSV41_KV_SPLIT=0`, `TF_DSV41_POOL_TOKENS=2097152` (4096-aligned),
     `TF_DSV41_EXPERT_TOPP=0.85`, `TF_DSV41_DEPTH_JOINT=2`,
-    `TF_DSV41_CALIB_DIR=/state/calib-zig-clean`.
+    `TF_DSV41_CALIB_DIR=/state/calib-zig-clean`, `TF_DSV41_SPEC_NUCLEUS=1`.
+  - `TF_DSV41_IMAGES=native`, `TF_DSV41_BIAS_VL=1`, `--vision`
+    (`--vision-max-images 16`, `--vision-image-tokens 4096`,
+    `--vision-image-cache-mib 512`) with `libturbojpeg0` + `libwebpdecoder3`.
   - `TF_DSV41_PF_4K=0`, `TF_DSV41_PREFILL_CHUNK=2048`,
-    `TF_DSV41_PREFILL_ROWS=2048` (avoids per-prompt 2.2 GiB cuMemAlloc
-    compaction stalls on GB10 unified memory).
+    `TF_DSV41_PREFILL_ROWS=2048`, `TF_DSV41_PREFILL_DECODE_ROWS=512`,
+    `TF_DSV41_PROGRAMS_MAX=1024`, `TF_SSE_PACE=1` (avoids per-prompt 2.2 GiB
+    cuMemAlloc compaction stalls and active-decoder stalls on GB10).
+  - Optional vanilla TensorFold GB10 DRM display carveout
+    (`TF_CUDA_CARVEOUT=1`, `TF_CUDA_CARVEOUT_MIB=1792`, `/dev/dri/card0` on
+    headless Sparks with `nvidia_drm modeset=1`): +1792 MiB/Spark for KV pool.
   - Host tuning on both Sparks: `vm.compaction_proactiveness=0`,
     THP `never`, shared mode-0600 32-byte `rank-secret`,
     `serve/seccomp-io-uring.json`, `--ulimit stack=67108864`, and

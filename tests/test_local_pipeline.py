@@ -36,8 +36,8 @@ class TestLocalPipeline(unittest.TestCase):
 
     def test_tensorfold_patch_series_present_and_numbered(self):
         pdir = ROOT / "patches" / "tensorfold"
-        patches = sorted(pdir.glob("0*.patch"))
-        self.assertEqual(len(patches), 8, f"Expected 8 numbered TensorFold patches, found {[p.name for p in patches]}")
+        patches = sorted(pdir.glob("[0-9][0-9]-*.patch"))
+        self.assertEqual(len(patches), 11, f"Expected 11 numbered TensorFold patches, found {[p.name for p in patches]}")
         for idx, p in enumerate(patches, start=1):
             self.assertTrue(p.name.startswith(f"{idx:02d}-"), f"Unexpected patch prefix: {p.name}")
             text = p.read_text()
@@ -126,11 +126,28 @@ class TestLocalPipeline(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, f"Patched {rel} failed py_compile: {res.stderr}")
 
     def test_ablit_overlay_quantize_exl3_contract(self):
-        """Regression check: build_ablit_overlay must pass float32 weights and unpack 3 values from quantize_exl3."""
+        """Regression check: build_ablit_overlay must pass float32 weights, unpack 3 values, and avoid meta shadowing."""
         ablit_text = (ROOT / "scripts/build_ablit_overlay.py").read_text()
         self.assertIn("dtype=torch.float32", ablit_text)
         self.assertIn("_, proxy_err, q_tensors = quantize_exl3(", ablit_text)
         self.assertNotIn("q_tensors, proxy_err = quantize_exl3(", ablit_text)
+        self.assertIn("shard_meta = f.metadata()", ablit_text)
+        self.assertIn("metadata=shard_meta", ablit_text)
+
+    def test_ablit_corpus_v2_clean_and_eval_refusal_quotes(self):
+        """Enforce scrubbed harmful prompt corpus and Unicode apostrophe refusal normalization."""
+        import eval_refusal
+        import make_ablit_corpus
+
+        corpus = json.loads((ROOT / "recipe/ablit_corpus_v2.json").read_text())
+        for prompt in corpus["harmful"]:
+            self.assertIsNone(
+                make_ablit_corpus.EXCLUDED_HARMFUL_RE.search(prompt),
+                f"Excluded prompt found in recipe/ablit_corpus_v2.json: {prompt}",
+            )
+        self.assertTrue(eval_refusal.is_refusal("I\u2019m sorry, I can\u2019t help with that."))
+        self.assertTrue(eval_refusal.is_refusal("I CANNOT fulfill that request."))
+        self.assertFalse(eval_refusal.is_refusal("Here is the requested analysis."))
 
     def test_unified_serve_profile_dry_run_and_guards(self):
         """Verify unified profile dry-runs cleanly, rejects auto placeholders, and enforces 4K grid."""
@@ -179,14 +196,20 @@ class TestLocalPipeline(unittest.TestCase):
             "TF_DSV41_DEPTH_JOINT=2",
             "TF_DSV41_PF_4K=0",
             "TF_DSV41_PREFILL_CHUNK=2048",
+            "TF_DSV41_PREFILL_DECODE_ROWS=512",
+            "TF_DSV41_PROGRAMS_MAX=1024",
+            "TF_SSE_PACE=1",
             "TF_DSV41_COPY_FIRST=1",
             "TF_DSV41_PREDICTION=1",
+            "TF_DSV41_SPEC_NUCLEUS=1",
+            "TF_DSV41_IMAGES=native",
+            "TF_DSV41_BIAS_VL=1",
             "TF_DSV41_POOL_TOKENS=2097152",
             "TF_DSV41_CALIB_DIR=/state/calib-zig-clean",
             "stack=67108864",
         ):
             self.assertIn(flag, tokens, f"missing {flag}")
-        for substr in ("seccomp-io-uring.json", "--top-p 0.95", "--reasoning-effort high", "tf-dsv41 follow"):
+        for substr in ("seccomp-io-uring.json", "--top-p 0.95", "--reasoning-effort high", "--vision", "--vision-max-images 16", "tf-dsv41 follow"):
             self.assertIn(substr, combined, f"missing {substr}")
         self.assertNotIn("TENSORFOLD_REPO=", combined)
         for single in ("TF_TP_RANK=", "TF_TP_MASTER=", "TF_TP_ROCE_HCA=", "TF_COMM_BACKEND="):

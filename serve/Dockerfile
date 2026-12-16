@@ -1,8 +1,8 @@
 # Reproducible ARM64 (GB10 sm_121) serving image built from pure vanilla
-# ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c + patches/tensorfold/01..08.
+# ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c + patches/tensorfold/01..11.
 #
 # Build from the repository root on a DGX Spark (aarch64):
-#   docker build -f serve/Dockerfile -t deepseek-1214-tensorfold:0d6f7697-p8 .
+#   docker build -f serve/Dockerfile -t deepseek-1214-tensorfold:0d6f7697-p11 .
 
 ARG CUDA_BASE=nvidia/cuda:13.0.0-devel-ubuntu24.04
 ARG TENSORFOLD_REV=0d6f769775afd2e66896eb1081b59c7a1318155c
@@ -35,7 +35,7 @@ RUN git init tensorfold \
 
 COPY patches/tensorfold /patches/tensorfold
 RUN cd /src/tensorfold \
-    && for p in /patches/tensorfold/0*.patch; do \
+    && for p in /patches/tensorfold/[0-9][0-9]-*.patch; do \
          echo "Applying $(basename "$p")..."; \
          patch -p1 --batch --forward < "$p"; \
        done
@@ -73,6 +73,7 @@ FROM nvidia/cuda:13.0.0-runtime-ubuntu24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl libibverbs1 ibverbs-providers librdmacm1 libnccl2 \
+      libturbojpeg0 libwebpdecoder3 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/tensorfold /opt/tensorfold
@@ -84,6 +85,6 @@ ENV PATH="/opt/tensorfold/bin:${PATH}" \
     NVIDIA_DRIVER_CAPABILITIES="compute,utility"
 
 LABEL org.tensorfold.zig-commit="0d6f769775afd2e66896eb1081b59c7a1318155c" \
-      org.tensorfold.patches="01..08"
+      org.tensorfold.patches="01..11"
 
 CMD ["tensorfold-dsv41", "--help"]

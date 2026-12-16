@@ -1,0 +1,1980 @@
+Subject: [PATCH 09] Native CUDA vision tower, aligner, and server wiring for DeepSeek-V4.1
+
+License: Apache-2.0 (see LICENSE and NOTICE).
+Ports and adapts the native CUDA vision tower (BF16 ViT + 3x3 aligner + span delimiters,
+cuBLASLt/cuBLAS wrapper, vision CUDA kernels, and image-row forward hooks) from
+Jay Leaton (jayleaton, https://github.com/jayleaton/deepseek-v41-tensorfold-spark,
+Copyright 2026 Jay Leaton, Apache-2.0) onto vanilla ashhart/TensorFold @ 0d6f7697,
+and connects it to TensorFold's native OpenAI/Anthropic server image pipeline on rank 0:
+
+  - zig/kernels/cuda/deepseek_v41_vision/vision.cu (Jay Leaton):
+    BF16/FP32 patch embedding, 2D RoPE, flash-style vision attention, LayerNorm,
+    GELU, 3x3 spatial aligner gather, and span delimiter concatenation.
+  - zig/src/families/deepseek_v41/vision_{kernels,blas,plan,tower}.zig (Jay Leaton):
+    rank-0 CUDA BF16 vision encoder, cuBLASLt/cuBLAS GEMM wrapper, and workspace
+    planner (~0.97 GB BF16 on rank 0).
+  - zig/src/families/deepseek_v41/vision_prep.zig:
+    pure-CPU vision_config parser, PNG/JPEG/WebP image preprocessor (core.picture),
+    and deterministic virtual token ID mapping in [1<<24, (1<<31)-1].
+  - zig/src/families/deepseek_v41/vision_rows.zig:
+    hooks.Vision vtable (fill/checkWindow/keep/split), per-slot image staging and
+    deterministic virtual-ID rewriting (preserving prefix cache isolation), rank-0
+    GPU span LRU cache (TF_DSV41_VISION_CACHE_MB, default 128 MiB), gate.bias_vl
+    loading directly from the model pack when TF_DSV41_BIAS_VL=1, and server Prep.
+  - zig/src/families/deepseek_v41/block_prefill_emit.zig:
+    strip plan-time image options (image_rows = 0, image_keep = false) inside planRuns()
+    so multi-segment text runs still emit and bind shared workspace roles (e.g. w.mpos64)
+    when TF_DSV41_IMAGES=native + TF_DSV41_BIAS_VL=1 sets image_rows = -1 at boot.
+  - Wired into dsv41_units.zig, kernels.zig, engine_hooks.zig, cuda_model.zig,
+    target.zig, serve_engine.zig, and cuda_test.zig (123/123 host CUDA tests pass).
+
+Original CUDA vision tower implementation: Jay Leaton (jayleaton).
+Upstream TensorFold engine & forward image hooks: Ash Hart (ashhart) & contributors.
+
+diff --git a/zig/build/dsv41_units.zig b/zig/build/dsv41_units.zig
+index 5f3efbcb..67816ce9 100644
+--- a/zig/build/dsv41_units.zig
++++ b/zig/build/dsv41_units.zig
+@@ -36,6 +36,7 @@ pub const units = [_]cuda_build.Kernel{
+ pub const optional = [_]cuda_build.Kernel{
+     .{ .name = "dsv41_sampling", .src = "deepseek_v41/sampling", .min_sm = 80, .flags = &.{ "-O3", "--fmad=false" } },
+     .{ .name = "dsv41_lin2", .src = "exl3_block/lin2", .min_sm = 90, .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
++    .{ .name = "dsv41_vision", .src = "deepseek_v41_vision/vision", .min_sm = 80, .flags = &.{ "-O3", "--fmad=false" } },
+ };
+ 
+ /// The release-format set (release_fp8 checkpoints): sm_121a's block-scaled mma only, IEEE glue arithmetic.
+diff --git a/zig/kernels/cuda/deepseek_v41_vision/vision.cu b/zig/kernels/cuda/deepseek_v41_vision/vision.cu
+new file mode 100644
+index 00000000..17dd9fb7
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41_vision/vision.cu
+@@ -0,0 +1,282 @@
++// CUDA vision tower kernels for DeepSeek-V4.1 (ViT + 3x3 aligner + span delimiters).
++// Ported from Jay Leaton (jayleaton/deepseek-v41-tensorfold-spark) onto ashhart/TensorFold @ 0d6f7697.
++//
++// DeepSeek-V4.1's vision tower glue (vision.py ``Tower``), each kernel the torch op sequence the Python engine runs,
++// in torch's order and roundings (separate fp32 ops as _rn intrinsics, which never contract; libdevice's expf / erff /
++// powf / cosf / sinf under nvcc's defaults as torch builds them: no fast math, fmad on), so the tower's bits are torch's:
++//   rms        _rms: x.float(); sum(x^2) as at::native's inner-dim reduce (32 lanes, 4 accumulators of float4
++//              loads, combined 0+1+2+3, shuffle-down 16..1), * 1/D, + eps, rsqrtf, x * r, w.float() * x, -> bf16
++//   rope       _rope + _rotate on q and k of the qkv rows, v copied: [n, 3 D] -> q, k, v as [heads, n, 64]
++//   attn       F.scaled_dot_product_attention's FLASH backend (FA2 fwd, hdim 64: 128 x 128 tiles, 4 warps, key
++//              blocks last first, exp2f(s * scale - max * scale) unfused (flash built with UNFUSE_FMA), P in bf16,
++//              the row sums quad-reduced at the end)
++//   silu_mul   F.silu(g) * u on the w1 rows' halves; gelu  F.gelu (erf); add  x + y (bf16, fp32 math)
++//   span       the image's span rows: image_start / image_newline / image_end and the aligner rows in prompt order
++#include <cuda_bf16.h>
++#include <cstdint>
++
++namespace dsv41_vision {
++
++__device__ __forceinline__ float bf(const __nv_bfloat16 v) { return __bfloat162float(v); }
++__device__ __forceinline__ __nv_bfloat16 rn(const float v) { return __float2bfloat16_rn(v); }
++
++// rms: one warp a row (blockDim 32 x 16, the reduce config of a [n, 1024] float mean with n >= 16)
++extern "C" __global__ void __launch_bounds__(512) dsv41_vision_rms(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
++                                                  __nv_bfloat16* __restrict__ out, int n, int D, float eps) {
++    const int row = blockIdx.x * blockDim.y + threadIdx.y;
++    if (row >= n) return;
++    const int lane = threadIdx.x;
++    const __nv_bfloat16* xr = x + (size_t)row * D;
++    float acc[4] = {0.f, 0.f, 0.f, 0.f};
++    for (int idx = lane; idx * 4 + 3 < D; idx += 32) {
++#pragma unroll
++        for (int i = 0; i < 4; i++) {
++            const float v = bf(xr[idx * 4 + i]);
++            acc[i] = __fadd_rn(acc[i], __fmul_rn(v, v));
++        }
++    }
++    float s = __fadd_rn(__fadd_rn(__fadd_rn(acc[0], acc[1]), acc[2]), acc[3]);
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) s = __fadd_rn(s, __shfl_down_sync(0xffffffffu, s, off));
++    s = __shfl_sync(0xffffffffu, s, 0);
++    const float r = rsqrtf(__fadd_rn(__fmul_rn(s, 1.0f / (float)D), eps));
++    for (int j = lane; j < D; j += 32) out[(size_t)row * D + j] = rn(__fmul_rn(bf(w[j]), __fmul_rn(bf(xr[j]), r)));
++}
++
++// rope: inv[i] = 1 / 10000^(2i/32) (torch: theta ** (arange / dim), reciprocal); f = (h | w) * inv; cos / sin fp32
++extern "C" __global__ void dsv41_vision_rope(const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k,
++                            __nv_bfloat16* __restrict__ v, int n, int nw, int heads, float theta) {
++    const int p = blockIdx.x;          // patch
++    const int t = threadIdx.x;         // heads * 32 threads: (head, j) for j < 32
++    const int h = t / 32, j = t % 32;
++    if (p >= n || h >= heads) return;
++    const int D = heads * 64;
++    const int half = j < 16 ? j : j - 16;
++    const float e = __fdiv_rn((float)(2 * half), 32.0f);
++    const float inv = __fdiv_rn(1.0f, powf(theta, e));
++    const float pos = (float)(j < 16 ? p / nw : p % nw);
++    const float f = __fmul_rn(pos, inv);
++    const float c = cosf(f), s = sinf(f);
++    const __nv_bfloat16* row = qkv + (size_t)p * 3 * D;
++    const size_t o = ((size_t)h * n + p) * 64;
++#pragma unroll
++    for (int which = 0; which < 2; which++) {
++        const __nv_bfloat16* src = row + which * D + h * 64;
++        const float a = bf(src[j]), b = bf(src[j + 32]);
++        __nv_bfloat16* dst = which == 0 ? q : k;
++        dst[o + j] = rn(__fsub_rn(__fmul_rn(a, c), __fmul_rn(b, s)));
++        dst[o + j + 32] = rn(__fadd_rn(__fmul_rn(b, c), __fmul_rn(a, s)));
++    }
++    v[o + j] = row[2 * D + h * 64 + j];
++    v[o + j + 32] = row[2 * D + h * 64 + j + 32];
++}
++
++// ---- attention: FA2's forward (hdim 64, kBlockM = kBlockN = 128, 4 warps, SM80 m16n8k16 bf16 MMA) ----------------
++__device__ __forceinline__ void mma16816(float* d, const uint32_t* a, const uint32_t* b) {
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
++                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
++}
++__device__ __forceinline__ uint32_t pack2(__nv_bfloat16 lo, __nv_bfloat16 hi) {
++    return (uint32_t)__bfloat16_as_ushort(lo) | ((uint32_t)__bfloat16_as_ushort(hi) << 16);
++}
++
++constexpr int BM = 128, BN = 128, HD = 64;
++
++// one CTA: 128 query rows of one head; warp w owns rows w*16 + {0, 64} (two m16 tiles), every key column of a block
++extern "C" __global__ void __launch_bounds__(128) dsv41_vision_attn(const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K,
++                                                   const __nv_bfloat16* __restrict__ V, __nv_bfloat16* __restrict__ O,
++                                                   int n, int heads, float scale_log2) {
++    __shared__ __nv_bfloat16 sk[BN][HD + 8];
++    __shared__ __nv_bfloat16 sv[BN][HD + 8];
++    const int head = blockIdx.y, m0 = blockIdx.x * BM;
++    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
++    const int g = lane / 4, q4 = lane % 4; // the MMA fragment's row group and column pair
++    const __nv_bfloat16* Qh = Q + (size_t)head * n * HD;
++    const __nv_bfloat16* Kh = K + (size_t)head * n * HD;
++    const __nv_bfloat16* Vh = V + (size_t)head * n * HD;
++    // Q's A fragments stay in registers for the whole key loop (rows past n read as 0)
++    uint32_t qa[2][HD / 16][4];
++#pragma unroll
++    for (int mi = 0; mi < 2; mi++)
++#pragma unroll
++        for (int kk = 0; kk < HD / 16; kk++)
++#pragma unroll
++            for (int e = 0; e < 4; e++) {
++                const int r = m0 + warp * 16 + mi * 64 + g + (e & 1) * 8;
++                const int c = kk * 16 + q4 * 2 + (e >> 1) * 8;
++                const __nv_bfloat16 z = __float2bfloat16_rn(0.f);
++                qa[mi][kk][e] = r < n ? pack2(Qh[(size_t)r * HD + c], Qh[(size_t)r * HD + c + 1]) : pack2(z, z);
++            }
++    float acc_o[2][8][4];   // [m tile][hd / 8][4]
++    float row_max[2][2], row_sum[2][2];
++#pragma unroll
++    for (int mi = 0; mi < 2; mi++) {
++#pragma unroll
++        for (int d = 0; d < 8; d++) acc_o[mi][d][0] = acc_o[mi][d][1] = acc_o[mi][d][2] = acc_o[mi][d][3] = 0.f;
++        row_max[mi][0] = row_max[mi][1] = -INFINITY;
++        row_sum[mi][0] = row_sum[mi][1] = 0.f;
++    }
++    const int nblocks = (n + BN - 1) / BN;
++    for (int nb = nblocks - 1; nb >= 0; nb--) {
++        const bool first = nb == nblocks - 1;
++        __syncthreads();
++        for (int i = tid; i < BN * HD; i += 128) {
++            const int r = i / HD, c = i % HD, key = nb * BN + r;
++            sk[r][c] = key < n ? Kh[(size_t)key * HD + c] : __float2bfloat16_rn(0.f);
++            sv[r][c] = key < n ? Vh[(size_t)key * HD + c] : __float2bfloat16_rn(0.f);
++        }
++        __syncthreads();
++#pragma unroll
++        for (int mi = 0; mi < 2; mi++) {
++            float s[16][4];
++#pragma unroll
++            for (int ni = 0; ni < 16; ni++) s[ni][0] = s[ni][1] = s[ni][2] = s[ni][3] = 0.f;
++#pragma unroll
++            for (int kk = 0; kk < HD / 16; kk++) {
++                const uint32_t* a = qa[mi][kk];
++#pragma unroll
++                for (int ni = 0; ni < 16; ni++) {
++                    uint32_t b[2];
++                    b[0] = pack2(sk[ni * 8 + g][kk * 16 + q4 * 2], sk[ni * 8 + g][kk * 16 + q4 * 2 + 1]);
++                    b[1] = pack2(sk[ni * 8 + g][kk * 16 + q4 * 2 + 8], sk[ni * 8 + g][kk * 16 + q4 * 2 + 9]);
++                    mma16816(s[ni], a, b);
++                }
++            }
++            // the mask past the last key (FA2 apply_mask: -inf)
++#pragma unroll
++            for (int ni = 0; ni < 16; ni++)
++#pragma unroll
++                for (int e = 0; e < 4; e++)
++                    if (nb * BN + ni * 8 + q4 * 2 + (e & 1) >= n) s[ni][e] = -INFINITY;
++            // softmax_rescale_o: rows (g) -> e 0,1 ; (g + 8) -> e 2,3 ; columns in (ni, pair) order
++#pragma unroll
++            for (int hr = 0; hr < 2; hr++) {
++                float mx = first ? s[0][hr * 2] : row_max[mi][hr];
++#pragma unroll
++                for (int ni = 0; ni < 16; ni++)
++#pragma unroll
++                    for (int e = 0; e < 2; e++)
++                        if (!(first && ni == 0 && e == 0)) mx = fmaxf(mx, s[ni][hr * 2 + e]);
++                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
++                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
++                float sc = 1.f;
++                if (!first) {
++                    const float prev = row_max[mi][hr];
++                    const float cur = mx == -INFINITY ? 0.f : mx;
++                    sc = exp2f(__fmul_rn(__fsub_rn(prev, cur), scale_log2));
++#pragma unroll
++                    for (int d = 0; d < 8; d++) {
++                        acc_o[mi][d][hr * 2] = __fmul_rn(acc_o[mi][d][hr * 2], sc);
++                        acc_o[mi][d][hr * 2 + 1] = __fmul_rn(acc_o[mi][d][hr * 2 + 1], sc);
++                    }
++                }
++                row_max[mi][hr] = mx;
++                const float ms = mx == -INFINITY ? 0.f : __fmul_rn(mx, scale_log2);
++                // FA2's row_sum *= scale and the first add are one FFMA (UNFUSE_FMA guards only exp)
++                float sum = 0.f;
++#pragma unroll
++                for (int ni = 0; ni < 16; ni++)
++#pragma unroll
++                    for (int e = 0; e < 2; e++) {
++                        const float p = exp2f(__fsub_rn(__fmul_rn(s[ni][hr * 2 + e], scale_log2), ms));
++                        s[ni][hr * 2 + e] = p;
++                        if (ni == 0 && e == 0) sum = first ? p : __fmaf_rn(row_sum[mi][hr], sc, p);
++                        else sum = __fadd_rn(sum, p);
++                    }
++                row_sum[mi][hr] = sum;
++            }
++            // O += P V: P (bf16) as the A operand, 8 k16 steps over the block's keys
++#pragma unroll
++            for (int kk = 0; kk < BN / 16; kk++) {
++                uint32_t a[4];
++                a[0] = pack2(rn(s[2 * kk][0]), rn(s[2 * kk][1]));
++                a[1] = pack2(rn(s[2 * kk][2]), rn(s[2 * kk][3]));
++                a[2] = pack2(rn(s[2 * kk + 1][0]), rn(s[2 * kk + 1][1]));
++                a[3] = pack2(rn(s[2 * kk + 1][2]), rn(s[2 * kk + 1][3]));
++#pragma unroll
++                for (int d = 0; d < 8; d++) {
++                    uint32_t b[2];
++                    b[0] = pack2(sv[kk * 16 + q4 * 2][d * 8 + g], sv[kk * 16 + q4 * 2 + 1][d * 8 + g]);
++                    b[1] = pack2(sv[kk * 16 + q4 * 2 + 8][d * 8 + g], sv[kk * 16 + q4 * 2 + 9][d * 8 + g]);
++                    mma16816(acc_o[mi][d], a, b);
++                }
++            }
++        }
++    }
++    // normalize_softmax_lse: the row sums quad-allreduced, 1 / sum (1 for 0 / NaN), O * inv, bf16
++#pragma unroll
++    for (int mi = 0; mi < 2; mi++)
++#pragma unroll
++        for (int hr = 0; hr < 2; hr++) {
++            float sum = row_sum[mi][hr];
++            sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 2));
++            sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 1));
++            const float inv = (sum == 0.f || sum != sum) ? 1.f : __fdiv_rn(1.f, sum);
++            const int row = m0 + warp * 16 + mi * 64 + g + hr * 8;
++            if (row >= n) continue;
++#pragma unroll
++            for (int d = 0; d < 8; d++) {
++                const int col = d * 8 + q4 * 2;
++                __nv_bfloat16* o = O + (size_t)row * heads * HD + head * HD + col;
++                o[0] = rn(__fmul_rn(acc_o[mi][d][hr * 2], inv));
++                o[1] = rn(__fmul_rn(acc_o[mi][d][hr * 2 + 1], inv));
++            }
++        }
++}
++
++// silu_mul: h [n, 2 I] -> out [n, I] = bf16(bf16(silu(g)) * u)
++extern "C" __global__ void dsv41_vision_silu_mul(const __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ out, long long n, int I) {
++    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n * I) return;
++    const long long r = i / I, c = i % I;
++    const float g = bf(h[r * 2 * I + c]);
++    const float sg = bf(rn(__fdiv_rn(g, __fadd_rn(1.0f, expf(-g)))));
++    out[i] = rn(__fmul_rn(sg, bf(h[r * 2 * I + I + c])));
++}
++
++// gelu (approximate='none'): x * 0.5 * (1 + erf(x * M_SQRT1_2)), in place
++extern "C" __global__ void dsv41_vision_gelu(__nv_bfloat16* __restrict__ x, long long n) {
++    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    const float v = bf(x[i]);
++    x[i] = rn(__fmul_rn(__fmul_rn(v, 0.5f), __fadd_rn(1.0f, erff(__fmul_rn(v, 0.70710678118654752440f)))));
++}
++
++// add: x += y (bf16, fp32 sum)
++extern "C" __global__ void dsv41_vision_add(__nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ y, long long n) {
++    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    x[i] = rn(__fadd_rn(bf(x[i]), bf(y[i])));
++}
++
++// unfold (the aligner's pad + unfold): x [h, w, C] -> F.unfold's [C r r, L], row c r r + kh r + kw, zero past h / w
++extern "C" __global__ void dsv41_vision_unfold(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ out, int h, int w, int C, int r) {
++    const int L = blockIdx.x;
++    const size_t rows = gridDim.x;
++    const int lw = (w + r - 1) / r;
++    const int by = L / lw, bx = L % lw;
++    for (int col = threadIdx.x; col < C * r * r; col += blockDim.x) {
++        const int c = col / (r * r), kh = (col / r) % r, kw = col % r;
++        const int y = by * r + kh, xx = bx * r + kw;
++        out[(size_t)col * rows + L] = (y < h && xx < w) ? x[((size_t)y * w + xx) * C + c] : __float2bfloat16_rn(0.f);
++    }
++}
++
++// span: out [lh (lw + 1) + 2, D]: start, (lw aligner rows, newline) x lh, end
++extern "C" __global__ void dsv41_vision_span(const __nv_bfloat16* __restrict__ feats, const __nv_bfloat16* __restrict__ start,
++                            const __nv_bfloat16* __restrict__ newline, const __nv_bfloat16* __restrict__ end,
++                            __nv_bfloat16* __restrict__ out, int lh, int lw, int D) {
++    const int i = blockIdx.x;
++    const int total = lh * (lw + 1) + 2;
++    const __nv_bfloat16* src;
++    if (i == 0) src = start;
++    else if (i == total - 1) src = end;
++    else {
++        const int r = (i - 1) / (lw + 1), c = (i - 1) % (lw + 1);
++        src = c == lw ? newline : feats + ((size_t)r * lw + c) * D;
++    }
++    for (int j = threadIdx.x; j < D; j += blockDim.x) out[(size_t)i * D + j] = src[j];
++}
++
++} // namespace dsv41_vision
+diff --git a/zig/src/families/deepseek_v41/block_prefill_emit.zig b/zig/src/families/deepseek_v41/block_prefill_emit.zig
+index b8d29d22..052de745 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_emit.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_emit.zig
+@@ -45,7 +45,13 @@ pub fn emitMulti(a: std.mem.Allocator, cfg: *const Config, w: *const block.Width
+ }
+ 
+ /// The multi-segment runs' programs at their largest, for the buffer plan; a run its options refuse adds nothing.
+-pub fn planRuns(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, enc: []const u32, dec: ?[]const u32, rows: i64, part: Part) !std.ArrayList([]const calls.Call) {
++pub fn planRuns(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o_in: block.Options, enc: []const u32, dec: ?[]const u32, rows: i64, part: Part) !std.ArrayList([]const calls.Call) {
++    // Multi-segment runs only execute text-only segments (emitMulti refuses image_rows != 0),
++    // so strip plan-time image options (image_rows = -1) when sizing their shared buffer roles
++    // such as w.mpos64 (mirroring forward_prefill_k4.zig).
++    var o = o_in;
++    o.image_rows = 0;
++    o.image_keep = false;
+     var out: std.ArrayList([]const calls.Call) = .empty;
+     if (rows > 2 * 17) {
+         const sp = [_]Span{ .{ .slot = 0, .start = 0, .n = rows - 17 }, .{ .slot = 1, .start = 0, .n = 17 } };
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 9b291ab1..88920c38 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -7,6 +7,7 @@ const dk = @import("dsv41_kernels");
+ const tp = @import("tp");
+ const Config = @import("config.zig").Config;
+ const Pack = @import("pack.zig").Pack;
++const vision_rows = @import("vision_rows.zig");
+ const plan = @import("plan.zig");
+ const named = @import("named.zig");
+ const load = @import("cuda_weights.zig");
+@@ -348,6 +349,8 @@ pub const Model = struct {
+         }
+         try @import("serve_knobs_apply.zig").apply(&m.f, a, io, m.tcfg.rank);
+         try @import("cuda_format.zig").checkKnobs(&m.cfg, m.f.opts, (try l2pf_mod.settings(m.f.opts)).mode != .off, try ex_stacks.enabled(), try forms_inplace.enabled());
++        // TF_DSV41_IMAGES=native: set before buffer plan and workspace sizing so image roles are bound on every rank.
++        try vision_rows.bootPlan(gpa, io, &m.f, &m.pack, &m.driver, &m.weights);
+         m.slots = try slots_mod.countFromEnv();
+         const pool_opts = try kvs.optionsFromEnv(@intCast(m.f.opts.limit), world);
+         // TF_CUDA_CARVEOUT=1: the pool's family tensors in the display carveout first; refused without a pool
+@@ -396,6 +399,7 @@ pub const Model = struct {
+         }
+         tr.plan(bp.totals());
+         try m.runner.bind(&bp);
++        try vision_rows.checkPlan(&m.f, &bp);
+         tr.step("buffer plan", cuda.usage(false));
+         const src: forms.Source = .{ .d = &m.driver, .weights = &m.weights, .plan = &m.pl };
+         for (bp.sizes.keys()) |role| {
+@@ -406,6 +410,8 @@ pub const Model = struct {
+             try m.f.upload(m.runner.addressOf(role).?, bytes);
+         }
+         tr.step("forms", cuda.usage(false));
++        try vision_rows.bootTower(gpa, io, &m.f, &m.pack, pack_dir, &m.driver, m.tcfg.rank);
++        if (m.f.vision != null) tr.step("vision tower", cuda.usage(false));
+         if (ablit_pack) |*x| {
+             m.wo_b = try wo_b_variants.Variants.load(gpa, io, x, &m.pl, &m.runner, &bp);
+             m.f.variant_selection = .{ .ctx = m, .select = selectVariantLocal };
+@@ -546,6 +552,7 @@ pub const Model = struct {
+         if (m.sessions) |x| x.deinitAfterDrain();
+         if (m.f.kv) |k| k.deinitAfterDrain();
+         if (m.carve) |c| kvs.closeCarveout(gpa, c); // the pool gave its spans back above
++        vision_rows.deinit(&m.f);
+         m.f.deinitAfterDrain();
+         if (m.l2pf) |p| {
+             m.runner.l2pf = null;
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index dc329b10..aba037d2 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -15,5 +15,9 @@ test {
+     _ = @import("catalog_test.zig");
+     _ = @import("cuda_format.zig");
+     _ = @import("launch_bounds_test.zig");
+-    inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling }) |m| std.testing.refAllDecls(m);
++    _ = @import("vision_plan.zig");
++    _ = @import("vision_prep.zig");
++    _ = @import("vision_rows.zig");
++    _ = @import("vision_blas.zig");
++    inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling, dk.vision }) |m| std.testing.refAllDecls(m);
+ }
+diff --git a/zig/src/families/deepseek_v41/engine_hooks.zig b/zig/src/families/deepseek_v41/engine_hooks.zig
+index 455e3394..b4b5d60c 100644
+--- a/zig/src/families/deepseek_v41/engine_hooks.zig
++++ b/zig/src/families/deepseek_v41/engine_hooks.zig
+@@ -19,6 +19,7 @@ pub fn open(f: *Forward) !void {
+         .gate = &@import("engram_gate_fwd.zig").table,
+         .round_graph = &round_graph_table,
+         .greedy = &greedy_table,
++        .vision = &@import("vision_rows.zig").hooks_table,
+         .branches = &@import("branches.zig").hooks_table,
+     });
+     try @import("forward_prefill.zig").attach(f);
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index f858a812..f6d8220a 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -12,6 +12,8 @@ pub const ops = @import("kernels_ops.zig");
+ pub const release = @import("kernels_release.zig");
+ /// sampling.cu (its own module, loaded by the keyed sampler)
+ pub const sampling = @import("sampling_kernels.zig");
++/// vision.cu (its own module, loaded by the rank-0 CUDA vision tower; ported from jayleaton)
++pub const vision = @import("vision_kernels.zig");
+ 
+ fn Blob(comptime import_name: []const u8) type {
+     return struct {
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index bec2f9d2..ff9c3101 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -20,6 +20,7 @@ const Allocator = std.mem.Allocator;
+ const sched_host = @import("sched_host.zig");
+ const serve_line = @import("serve_line.zig");
+ const round_graph = @import("round_graph.zig");
++const vision_rows = @import("vision_rows.zig");
+ 
+ /// The accepted settings of this rank; logging does not change the model or session.
+ pub fn logStartup(m: *model.Model, pieces_floor: bool) void {
+@@ -70,7 +71,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
+         problem.* = model.asset_names.unset;
+         return null;
+     };
+-    const s = Served.open(gpa, io, o.dir, assets, o.drafts, o.context, o.prompt_cache_gib) catch |e| {
++    const s = Served.openWithVision(gpa, io, o.dir, assets, o.drafts, o.context, o.prompt_cache_gib, null, o.vision) catch |e| {
+         problem.* = try std.fmt.allocPrint(a, "the DeepSeek-V4.1 CUDA engine cannot load {s} ({s})", .{ o.dir, @errorName(e) });
+         return null;
+     };
+@@ -112,13 +113,19 @@ pub const Served = struct {
+     sched: ?*sched_host.SchedHost = null,
+     /// TF_DSV41_LOOKUP_PLAN=1 (draft/lookup.zig): priced lookup drafts for each request's copies
+     lookup: ?*lookup.Planner = null,
++    /// Native CUDA vision image preprocessor context (rank 0, when TF_DSV41_IMAGES=native)
++    vision_prep: vision_rows.Prep = undefined,
+ 
+     /// Rank 0's engine over a loaded model (`drafts`: DSpark's pass, else serial windows through the same lanes).
+     pub fn open(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64) !*Served {
+-        return openBound(gpa, io, dir, assets, drafts, context, prompt_cache_gib, null);
++        return openWithVision(gpa, io, dir, assets, drafts, context, prompt_cache_gib, null, null);
+     }
+ 
+     pub fn openBound(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64, bound: ?*const @import("core").checkpoint_identity.Bound) !*Served {
++        return openWithVision(gpa, io, dir, assets, drafts, context, prompt_cache_gib, bound, null);
++    }
++
++    pub fn openWithVision(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64, bound: ?*const @import("core").checkpoint_identity.Bound, open_vision: ?api.VisionOpen) !*Served {
+         const m = try model.Model.open(gpa, io, dir, assets, .{ .drafts = drafts, .own_prefill = (try model.ownPrefillEnv()), .layers = try model.layersEnv(gpa), .prompt_cache_gib = prompt_cache_gib, .bound = bound });
+         errdefer m.close();
+         if (m.rank() != 0) return error.NotRankZero; // the other ranks run `tf-dsv41 follow`
+@@ -183,7 +190,11 @@ pub const Served = struct {
+         s.core = lanes.Engine.init(gpa, &s.cfg, s.x.backend(), s.clock.clock());
+         s.x.attach(&s.core);
+         const window: u32 = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit));
+-        s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null }));
++        const vision_offer: ?api.Vision = if (m.f.vision) |vptr| blk: {
++            s.vision_prep = .{ .io = io, .cfg = vision_rows.Rows.fromOpaque(vptr).cfg };
++            break :blk s.vision_prep.apiVision(open_vision);
++        } else null;
++        s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null, .vision = vision_offer }));
+         s.host.info_.draft_sources = draftSources(m.pass != null, s.cfg.max_copy > 0);
+         // the lanes run on LaneHost's thread: the model's CUDA context must be current there
+         s.host.on_thread = .{ .ctx = m, .run = bindContext };
+@@ -442,6 +453,7 @@ const HostInfo = struct {
+     prefill_step: u32 = 0,
+     structures: bool = false,
+     sessions: bool = false,
++    vision: ?api.Vision = null,
+ };
+ 
+ fn hostInfo(o: HostInfo) api.Info {
+@@ -455,6 +467,7 @@ fn hostInfo(o: HostInfo) api.Info {
+         .prefill_step = o.prefill_step,
+         .structures = o.structures,
+         .prompt_cache = o.sessions,
++        .vision = o.vision,
+     };
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 5aa9d912..7e454ed4 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -14,6 +14,7 @@ const ced = @import("ced.zig");
+ const pf = @import("forward_prefill.zig");
+ const gg = @import("grammar_gpu.zig");
+ const lp = @import("logprob_gpu.zig");
++const vision_rows = @import("vision_rows.zig");
+ const LogRow = lanes.logprob.Row;
+ 
+ pub const Error = error{ TreeWindow, Sampling, Slots, NotAChain, WindowRows };
+@@ -71,6 +72,8 @@ pub const GpuTarget = struct {
+     /// TF_DSV41_REPLAY_RUNS: slots whose decoder replay a batched run did (`finish` / `tail` skip it), and the runs
+     replayed: [16]bool = @splat(false),
+     replay_runs: u64 = 0,
++    /// Tracks whether `setImages` staged images for the upcoming `prefill` / `begin` on each slot.
++    slot_images_fresh: [16]bool = @splat(false),
+ 
+     /// A request's admission (kv/sched.zig Admission + the round's spills, with its first admission).
+     pub const Planned = struct { need: u32, hit: ?@import("kv").sessions.store.Hit, spills: []const u32 = &.{}, miss: @import("kv").sessions.store.Miss = .{} };
+@@ -79,7 +82,7 @@ pub const GpuTarget = struct {
+         return .{ .ptr = t, .vtable = &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = imagesFn, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt };
+ 
+     fn admit(p: *anyopaque, slot: u32, max_new: u64) void {
+         const t = self_(p);
+@@ -131,8 +134,44 @@ pub const GpuTarget = struct {
+         return if (finish_) finish(p, slot, ids, sampling, draw) else prefill(p, slot, ids, sampling, draw);
+     }
+ 
+-    fn prefill(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
++    fn imagesFn(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
+         const t = self_(p);
++        const ptr = t.f.vision orelse return error.NoImages;
++        if (slot >= t.slot_images_fresh.len) return error.Slots;
++        try vision_rows.Rows.fromOpaque(ptr).setSlotImages(slot, images);
++        t.slot_images_fresh[slot] = true;
++    }
++
++    fn consumeSlotImages(t: *GpuTarget, slot: u32) void {
++        if (slot >= t.slot_images_fresh.len) return;
++        if (t.slot_images_fresh[slot]) {
++            t.slot_images_fresh[slot] = false;
++        } else {
++            t.clearSlotImages(slot);
++        }
++    }
++
++    fn clearSlotImages(t: *GpuTarget, slot: u32) void {
++        if (slot < t.slot_images_fresh.len) t.slot_images_fresh[slot] = false;
++        if (t.f.vision) |ptr| vision_rows.Rows.fromOpaque(ptr).clearSlot(slot);
++    }
++
++    fn hasImages(t: *const GpuTarget, slot: u32) bool {
++        const ptr = t.f.vision orelse return false;
++        return vision_rows.Rows.fromOpaque(ptr).hasSlotImages(slot);
++    }
++
++    fn rewriteIds(t: *const GpuTarget, slot: u32, ids: []const u32, scratch: *std.ArrayList(u32)) ![]const u32 {
++        const ptr = t.f.vision orelse return ids;
++        return vision_rows.Rows.fromOpaque(ptr).rewriteIds(slot, ids, scratch);
++    }
++
++    fn prefill(p: *anyopaque, slot: u32, ids_in: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
++        const t = self_(p);
++        t.consumeSlotImages(slot);
++        var ids_scratch: std.ArrayList(u32) = .empty;
++        defer ids_scratch.deinit(t.f.gpa);
++        const ids = try t.rewriteIds(slot, ids_in, &ids_scratch);
+         const bits = t.takeFirst(slot);
+         if (!available(p, slot)) return error.SlotUnavailable;
+         try t.onSlot(slot);
+@@ -227,8 +266,12 @@ pub const GpuTarget = struct {
+         if (t.rows) |b| try b.beginPrefill(slot) else if (slot != 0) return error.Slots;
+     }
+ 
+-    fn begin(p: *anyopaque, slot: u32, ids: []const u32) anyerror!iface.Target.Begun {
++    fn begin(p: *anyopaque, slot: u32, ids_in: []const u32) anyerror!iface.Target.Begun {
+         const t = self_(p);
++        t.consumeSlotImages(slot);
++        var ids_scratch: std.ArrayList(u32) = .empty;
++        defer ids_scratch.deinit(t.f.gpa);
++        const ids = try t.rewriteIds(slot, ids_in, &ids_scratch);
+         if (!available(p, slot)) return error.SlotUnavailable;
+         if (!(t.own_prefill and t.prompt_tail == .verify)) return error.NoPieces;
+         if (t.f.opts.trace) try @import("layer_hash_forward.zig").begin(t.f, slot, ids);
+@@ -253,8 +296,11 @@ pub const GpuTarget = struct {
+         return .{ .at = r.at, .damaged = ss.stats.damaged != before, .miss = r.miss };
+     }
+ 
+-    fn piece(p: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
++    fn piece(p: *anyopaque, slot: u32, ids_in: []const u32, start: u64, end: u64, save: bool) anyerror!void {
+         const t = self_(p);
++        var ids_scratch: std.ArrayList(u32) = .empty;
++        defer ids_scratch.deinit(t.f.gpa);
++        const ids = try t.rewriteIds(slot, ids_in, &ids_scratch);
+         try t.onSlot(slot);
+         if (start == end and save) {
+             // a leaving prompt's finished rows kept as they stand (the lane host: its client left mid-prompt)
+@@ -286,8 +332,11 @@ pub const GpuTarget = struct {
+         };
+     }
+ 
+-    fn finish(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
++    fn finish(p: *anyopaque, slot: u32, ids_in: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+         const t = self_(p);
++        var ids_scratch: std.ArrayList(u32) = .empty;
++        defer ids_scratch.deinit(t.f.gpa);
++        const ids = try t.rewriteIds(slot, ids_in, &ids_scratch);
+         const bits = t.takeFirst(slot);
+         try t.onSlot(slot);
+         if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
+@@ -306,7 +355,10 @@ pub const GpuTarget = struct {
+     /// A round's pieces of several slots (TF_DSV41_PIECE_RUNS): their encoder passes in one run, then each snapshot.
+     fn pieces(p: *anyopaque, list: []const iface.Target.Piece) anyerror!void {
+         const t = self_(p);
+-        if (list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
++        const any_images = for (list) |q| {
++            if (t.hasImages(q.slot)) break true;
++        } else false;
++        if (!any_images and list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+             var segs: [16]pf.MultiSeg = undefined;
+             for (list, segs[0..list.len]) |q, *seg| {
+                 if (q.start >= q.end or q.end + 1 > q.ids.len) return error.NotAChain;
+@@ -446,7 +498,7 @@ pub const GpuTarget = struct {
+         var segs: [16]pf.MultiSeg = undefined;
+         var n: usize = 0;
+         for (list) |q| {
+-            if (q.ids.len < 2 or n == segs.len) continue;
++            if (q.ids.len < 2 or n == segs.len or t.hasImages(q.slot)) continue;
+             const end: u64 = q.ids.len - 1;
+             const tl = ced.tailOf(end);
+             if (tl.m <= 32) continue;
+@@ -559,6 +611,7 @@ pub const GpuTarget = struct {
+         return slot < t.releasing.len and !t.releasing[slot];
+     }
+     fn completeRelease(t: *GpuTarget, slot: u32) !void {
++        t.clearSlotImages(slot);
+         if (t.abandoning[slot]) try t.empty(slot) else try t.releaseNow(slot);
+         t.releasing[slot] = false;
+         t.abandoning[slot] = false;
+diff --git a/zig/src/families/deepseek_v41/vision_blas.zig b/zig/src/families/deepseek_v41/vision_blas.zig
+new file mode 100644
+index 00000000..3a3466ab
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_blas.zig
+@@ -0,0 +1,99 @@
++//! Runtime libcublas wrapper for unbiased DeepSeek-V4.1 vision tower linears.
++//! Ported from Jay Leaton (jayleaton/deepseek-v41-tensorfold-spark) onto ashhart/TensorFold @ 0d6f7697.
++//! Plain cuBLAS (libcublas, opened at run time) for the vision tower's unbiased linears: torch's ``F.linear`` without a
++//! bias is ``mm``, and with the preferred BLAS backend cuBLAS that is ``gemm_internal_cublas_bfloat16_helper``:
++//! ``cublasSetMathMode(DEFAULT_MATH)`` (bf16 reduced-precision reduction allowed), ``cublasGemmEx`` with fp32 compute
++//! and ``CUBLAS_GEMM_DEFAULT_TENSOR_OP``, on a handle whose stream and 32 MiB workspace are set before each call
++//! (``getCurrentCUDABlasHandle``: set stream, then workspace, as setting the stream resets it).
++const std = @import("std");
++
++pub const Status = c_int;
++pub const Handle = ?*opaque {};
++
++const op_n: c_int = 0;
++const op_t: c_int = 1;
++const r_16bf: c_int = 14; // CUDA_R_16BF
++const compute_32f: c_int = 68; // CUBLAS_COMPUTE_32F (what CUDA_R_32F migrates to under DEFAULT_MATH)
++const default_math: c_int = 0; // CUBLAS_DEFAULT_MATH
++const gemm_default_tensor_op: c_int = 99; // CUBLAS_GEMM_DEFAULT_TENSOR_OP
++
++/// torch's cuBLAS workspace on major 9 / 10 / 12 (``parseChosenWorkspaceSize``: 4096 * 8 KiB).
++pub const workspace_bytes: usize = 32 << 20;
++
++const S = Status;
++const CPtr = ?*const anyopaque;
++
++pub const Api = struct {
++    cublasCreate_v2: *const fn (*Handle) callconv(.c) S,
++    cublasDestroy_v2: *const fn (Handle) callconv(.c) S,
++    cublasSetStream_v2: *const fn (Handle, ?*anyopaque) callconv(.c) S,
++    cublasSetWorkspace_v2: *const fn (Handle, u64, usize) callconv(.c) S,
++    cublasSetMathMode: *const fn (Handle, c_int) callconv(.c) S,
++    cublasGetStatusName: *const fn (S) callconv(.c) ?[*:0]const u8,
++    cublasGemmEx: *const fn (Handle, c_int, c_int, c_int, c_int, c_int, CPtr, u64, c_int, c_int, u64, c_int, c_int, CPtr, u64, c_int, c_int, c_int, c_int) callconv(.c) S,
++};
++
++pub const Blas = struct {
++    lib: std.DynLib,
++    api: Api,
++    handle: Handle = null,
++
++    pub fn open() !Blas {
++        for ([_][]const u8{ "libcublas.so.13", "libcublas.so" }) |path| {
++            var lib = std.DynLib.open(path) catch continue;
++            errdefer lib.close();
++            var b: Blas = .{ .lib = lib, .api = undefined };
++            const info = @typeInfo(Api).@"struct";
++            inline for (info.field_names, info.field_types) |name, T| {
++                @field(b.api, name) = lib.lookup(T, name) orelse {
++                    std.log.err("{s} has no {s}", .{ path, name });
++                    return error.MissingSymbol;
++                };
++            }
++            try b.check(b.api.cublasCreate_v2(&b.handle), "cublasCreate");
++            return b;
++        }
++        return error.LibraryUnavailable;
++    }
++
++    pub fn close(b: *Blas) void {
++        _ = b.api.cublasDestroy_v2(b.handle);
++        b.lib.close();
++    }
++
++    fn check(b: *const Blas, s: Status, what: []const u8) !void {
++        if (s == 0) return;
++        const n = b.api.cublasGetStatusName(s);
++        std.log.err("{s}: {s} ({d})", .{ what, if (n) |p| std.mem.span(p) else "?", s });
++        return error.CublasFailed;
++    }
++
++    /// ``F.linear(x [m, k], W [n, k])`` -> y [m, n] bf16: column-major y^T [n, m] = W^T' x^T (opT on W, lda = ldb = k).
++    pub fn linear(b: *const Blas, stream: ?*anyopaque, workspace: u64, x: u64, xt: bool, m: usize, k: usize, w: u64, n: usize, y: u64) !void {
++        const api = b.api;
++        try b.check(api.cublasSetStream_v2(b.handle, stream), "cublasSetStream");
++        try b.check(api.cublasSetWorkspace_v2(b.handle, workspace, workspace_bytes), "cublasSetWorkspace");
++        try b.check(api.cublasSetMathMode(b.handle, default_math), "cublasSetMathMode");
++        const one: f32 = 1;
++        const zero: f32 = 0;
++        const ki: c_int = @intCast(k);
++        const ni: c_int = @intCast(n);
++        // `xt`: x a [k, m] buffer read as [m, k] (strides 1, m), as torch passes such a view: opT on x, ldb = m
++        const opx = if (xt) op_t else op_n;
++        const ldx: c_int = @intCast(if (xt) m else k);
++        try b.check(api.cublasGemmEx(b.handle, op_t, opx, ni, @intCast(m), ki, &one, w, r_16bf, ki, x, r_16bf, ldx, &zero, y, r_16bf, ni, compute_32f, gemm_default_tensor_op), "cublasGemmEx");
++    }
++};
++
++/// torch's ``_getAlignment`` (the cuBLASLt preference's MIN_ALIGNMENT_*): the largest power of two up to 256 dividing
++/// the address.
++pub fn alignment(p: u64) u32 {
++    return @intCast(@min(@as(u64, 256), p & (~p +% 1)));
++}
++
++test alignment {
++    try std.testing.expectEqual(@as(u32, 256), alignment(0x7f0000001000));
++    try std.testing.expectEqual(@as(u32, 128), alignment(0x7f0000001080));
++    try std.testing.expectEqual(@as(u32, 2), alignment(0x7f0000001082));
++    try std.testing.expectEqual(@as(u32, 1), alignment(0x7f0000001081));
++}
+diff --git a/zig/src/families/deepseek_v41/vision_kernels.zig b/zig/src/families/deepseek_v41/vision_kernels.zig
+new file mode 100644
+index 00000000..04280f2a
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_kernels.zig
+@@ -0,0 +1,145 @@
++//! DeepSeek-V4.1 vision tower CUDA kernel launches (`dsv41_vision.fatbin`).
++//! Ported from Jay Leaton (jayleaton/deepseek-v41-tensorfold-spark) onto ashhart/TensorFold @ 0d6f7697.
++//! vision.cu's launches (zig/kernels/cuda/deepseek_v41_vision): the vision tower's torch-order glue and its FA2-shaped
++//! attention, in their own fatbin (`dsv41_vision`). The fatbin is optional in the build: an empty image, and `load`
++//! refuses (TF_DSV41_IMAGES=native then refuses at boot).
++const std = @import("std");
++const cuda = @import("cuda");
++
++const Blob = struct {
++    pub const bytes align(16) = @embedFile("dsv41_fatbin_dsv41_vision").*;
++};
++const image: []const u8 = &Blob.bytes;
++
++/// The build embedded the kernels (-Dnvcc, or -Dfatbins with dsv41_vision.fatbin).
++pub const available = image.len > 0;
++
++const names = .{
++    .rms = "dsv41_vision_rms",
++    .rope = "dsv41_vision_rope",
++    .attn = "dsv41_vision_attn",
++    .silu = "dsv41_vision_silu_mul",
++    .gelu = "dsv41_vision_gelu",
++    .add = "dsv41_vision_add",
++    .unfold = "dsv41_vision_unfold",
++    .span = "dsv41_vision_span",
++};
++
++pub const Functions = struct {
++    module: cuda.Module,
++    rms: cuda.Function,
++    rope: cuda.Function,
++    attn: cuda.Function,
++    silu: cuda.Function,
++    gelu: cuda.Function,
++    add: cuda.Function,
++    unfold: cuda.Function,
++    span: cuda.Function,
++
++    pub fn load(d: *const cuda.Driver) !Functions {
++        if (!available) return error.VisionKernelNotBuilt;
++        var m = try cuda.Module.load(d, image);
++        errdefer m.unload();
++        var f: Functions = undefined;
++        f.module = m;
++        inline for (@typeInfo(@TypeOf(names)).@"struct".field_names) |name| @field(f, name) = try m.function(@field(names, name));
++        return f;
++    }
++
++    pub fn unload(f: *Functions) void {
++        f.module.unload();
++    }
++
++    pub fn ops(f: *const Functions, s: cuda.Stream) Ops {
++        return .{ .f = f, .s = s };
++    }
++};
++
++fn dims(x: usize, y: usize, z: usize) cuda.launch.Dim3 {
++    return .{ .x = @intCast(x), .y = @intCast(y), .z = @intCast(z) };
++}
++
++fn blocks(n: usize, per: usize) usize {
++    return (n + per - 1) / per;
++}
++
++/// The tower's launches on one stream.
++pub const Ops = struct {
++    f: *const Functions,
++    s: cuda.Stream,
++
++    fn go(o: Ops, func: cuda.Function, grid: cuda.launch.Dim3, block: cuda.launch.Dim3, args: *cuda.Args) !void {
++        try cuda.launch.launch(func, .{ .grid = grid, .block = block }, o.s, args);
++    }
++
++    /// _rms over [n, D] (n >= 16: torch's reduce config is then one warp a row; D a multiple of 128)
++    pub fn rms(o: Ops, x: u64, w: u64, out: u64, n: usize, D: usize, eps: f32) !void {
++        if (n < 16 or D % 128 != 0) return error.Shape;
++        var a: cuda.Args = .{};
++        a.add(x);
++        a.add(w);
++        a.add(out);
++        a.add(@as(c_int, @intCast(n)));
++        a.add(@as(c_int, @intCast(D)));
++        a.add(eps);
++        try o.go(o.f.rms, dims(blocks(n, 16), 1, 1), dims(32, 16, 1), &a);
++    }
++
++    pub fn rope(o: Ops, qkv: u64, q: u64, k: u64, v: u64, n: usize, nw: usize, heads: usize, theta: f32) !void {
++        var a: cuda.Args = .{};
++        inline for (.{ qkv, q, k, v }) |p| a.add(p);
++        a.add(@as(c_int, @intCast(n)));
++        a.add(@as(c_int, @intCast(nw)));
++        a.add(@as(c_int, @intCast(heads)));
++        a.add(theta);
++        try o.go(o.f.rope, dims(n, 1, 1), dims(heads * 32, 1, 1), &a);
++    }
++
++    pub fn attn(o: Ops, q: u64, k: u64, v: u64, out: u64, n: usize, heads: usize, scale_log2: f32) !void {
++        var a: cuda.Args = .{};
++        inline for (.{ q, k, v, out }) |p| a.add(p);
++        a.add(@as(c_int, @intCast(n)));
++        a.add(@as(c_int, @intCast(heads)));
++        a.add(scale_log2);
++        try o.go(o.f.attn, dims(blocks(n, 128), heads, 1), dims(128, 1, 1), &a);
++    }
++
++    pub fn siluMul(o: Ops, h: u64, out: u64, n: usize, I: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(h);
++        a.add(out);
++        a.add(@as(i64, @intCast(n)));
++        a.add(@as(c_int, @intCast(I)));
++        try o.go(o.f.silu, dims(blocks(n * I, 256), 1, 1), dims(256, 1, 1), &a);
++    }
++
++    pub fn gelu(o: Ops, x: u64, n: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(x);
++        a.add(@as(i64, @intCast(n)));
++        try o.go(o.f.gelu, dims(blocks(n, 256), 1, 1), dims(256, 1, 1), &a);
++    }
++
++    pub fn add(o: Ops, x: u64, y: u64, n: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(x);
++        a.add(y);
++        a.add(@as(i64, @intCast(n)));
++        try o.go(o.f.add, dims(blocks(n, 256), 1, 1), dims(256, 1, 1), &a);
++    }
++
++    pub fn unfold(o: Ops, x: u64, out: u64, h: usize, w: usize, C: usize, r: usize, L: usize) !void {
++        var a: cuda.Args = .{};
++        a.add(x);
++        a.add(out);
++        inline for (.{ h, w, C, r }) |v| a.add(@as(c_int, @intCast(v)));
++        try o.go(o.f.unfold, dims(L, 1, 1), dims(256, 1, 1), &a);
++    }
++
++    pub fn span(o: Ops, feats: u64, start: u64, newline: u64, end: u64, out: u64, lh: usize, lw: usize, D: usize) !void {
++        var a: cuda.Args = .{};
++        inline for (.{ feats, start, newline, end, out }) |p| a.add(p);
++        inline for (.{ lh, lw, D }) |v| a.add(@as(c_int, @intCast(v)));
++        try o.go(o.f.span, dims(lh * (lw + 1) + 2, 1, 1), dims(256, 1, 1), &a);
++    }
++};
+diff --git a/zig/src/families/deepseek_v41/vision_plan.zig b/zig/src/families/deepseek_v41/vision_plan.zig
+new file mode 100644
+index 00000000..3f4b48fc
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_plan.zig
+@@ -0,0 +1,55 @@
++//! Image prompt buffer role verification (`TF_DSV41_IMAGES=native`).
++//! Ported from Jay Leaton (jayleaton/deepseek-v41-tensorfold-spark) onto ashhart/TensorFold @ 0d6f7697.
++//! Image prompts' buffer roles (TF_DSV41_IMAGES=native): the plan's image options and its boot check.
++
++const std = @import("std");
++const block = @import("block.zig");
++const block_prefill = @import("block_prefill.zig");
++const buffers = @import("buffers.zig");
++const Config = @import("config.zig").Config;
++
++/// The plan's options: the keep buffer when images are on, both MoE calls at full rows with the image bias.
++pub fn planOptions(o: block.Options, images: bool, bias: bool) block.Options {
++    var p = o;
++    p.image_keep = images;
++    if (images and bias) p.image_rows = -1;
++    return p;
++}
++
++/// The first role a `rows`-row image segment adds to the same text segment's that `plan` lacks or holds smaller.
++pub fn missing(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, rows: i64, bias: bool, plan: *const buffers.Plan) !?[]const u8 {
++    var text: buffers.Plan = .{ .a = a };
++    try text.add(try block_prefill.emitPrefill(a, cfg, w, planOptions(o, false, false), layers, rows, 0, true));
++    var image: buffers.Plan = .{ .a = a };
++    try image.add(try block_prefill.emitPrefill(a, cfg, w, planOptions(o, true, bias), layers, rows, 0, true));
++    for (image.sizes.keys(), image.sizes.values()) |role, size| {
++        if ((text.sizes.get(role) orelse 0) >= size) continue;
++        if ((plan.sizes.get(role) orelse 0) < size) return role;
++    }
++    return null;
++}
++
++test "vision plan: planRuns still binds w.mpos64 when image_rows=-1 (TF_DSV41_IMAGES=native + TF_DSV41_BIAS_VL=1)" {
++    const check = @import("calls_check.zig");
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    var w: block.Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    for (0..40) |L| try w.gm.put(a, @intCast(L), .{ (1 << 3) | (1 << 4), (1 << 3) | (1 << 4) });
++    const enc = [_]u32{ 0, 1, 2 };
++    const dec = [_]u32{ 3 };
++    const limit: i64 = 1 << 20;
++    const pages = @divExact(limit, block.Pool.page);
++    var base: block.Options = .{ .prefill_rows = 2048, .limit = limit, .rope_rows = limit + 2048 };
++    base.pool = .{ .comp_pages = pages + 1, .ik_pages = pages + 1, .pts = pages, .split = false };
++    const planned = planOptions(base, true, true);
++    try std.testing.expectEqual(@as(i64, -1), planned.image_rows);
++    const runs = try block_prefill.planRuns(a, &cfg, &w, planned, &enc, &dec, 2048, .encoder);
++    try std.testing.expect(runs.items.len > 0);
++    var bp: buffers.Plan = .{ .a = a };
++    for (runs.items) |cs| try bp.add(cs);
++    try std.testing.expect(bp.sizes.get("w.mpos64") != null);
++}
+diff --git a/zig/src/families/deepseek_v41/vision_prep.zig b/zig/src/families/deepseek_v41/vision_prep.zig
+new file mode 100644
+index 00000000..b9a838c8
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_prep.zig
+@@ -0,0 +1,245 @@
++//! Pure-CPU DeepSeek-V4.1 image configuration, preprocessing, and virtual token ids.
++//! Decodes PNG/JPEG/WebP via core.picture and formats BF16-rounded patches matching DeepSeek image_processor.py.
++const std = @import("std");
++const picture = @import("core").picture;
++const image_opts = @import("image_opts.zig");
++
++/// Virtual token id range for image positions: above the text vocabulary and below 2^31.
++pub const VBASE: u32 = image_opts.VBASE;
++pub const VLIMIT: u32 = (1 << 31) - 1;
++pub const VSPAN: u64 = VLIMIT - VBASE;
++
++pub fn isVid(id: u32) bool {
++    return id >= VBASE;
++}
++
++/// Deterministic virtual id for span position `p` of an image with content+grid identity `hash`.
++pub fn vid(hash: u64, p: u32) u32 {
++    var h = std.hash.Wyhash.init(0x6d6167);
++    h.update(std.mem.asBytes(&hash));
++    h.update(std.mem.asBytes(&p));
++    const x: u64 = h.final();
++    return @intCast(VBASE + x % VSPAN);
++}
++
++/// DeepSeek-V4.1 `vision_config` plus `image_token_id` and text hidden width; defaults match 1214.
++pub const Config = struct {
++    layers: u32 = 32,
++    dim: u32 = 1024,
++    heads: u32 = 16,
++    inter: u32 = 2816,
++    patch: u32 = 14,
++    theta: f64 = 10000,
++    ratio: u32 = 3,
++    max_tokens: u32 = 1024,
++    min_pixels: u32 = 295936,
++    max_wh_ratio: ?u32 = null,
++    out_dim: u32 = 5120,
++    image_token_id: u32 = 129264,
++    eps: f32 = 1e-6,
++
++    pub fn headDim(c: Config) u32 {
++        return c.dim / c.heads;
++    }
++
++    pub fn patchValues(c: Config) u32 {
++        return 3 * c.patch * c.patch;
++    }
++
++    pub fn parse(a: std.mem.Allocator, text: []const u8, out_dim: u32) !?Config {
++        var arena = std.heap.ArenaAllocator.init(a);
++        defer arena.deinit();
++        const root = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{});
++        if (root != .object) return error.BadConfig;
++        const v = root.object.get("vision_config") orelse return null;
++        if (v == .null) return null;
++        if (v != .object) return error.BadConfig;
++        var c: Config = .{ .out_dim = out_dim };
++        const U = struct {
++            fn num(o: std.json.ObjectMap, key: []const u8) ?f64 {
++                const x = o.get(key) orelse return null;
++                return switch (x) {
++                    .integer => |i| @floatFromInt(i),
++                    .float => |f| f,
++                    else => null,
++                };
++            }
++        };
++        if (U.num(v.object, "num_hidden_layers")) |x| c.layers = @intFromFloat(x);
++        if (U.num(v.object, "hidden_size")) |x| c.dim = @intFromFloat(x);
++        if (U.num(v.object, "num_attention_heads")) |x| c.heads = @intFromFloat(x);
++        if (U.num(v.object, "intermediate_size")) |x| c.inter = @intFromFloat(x);
++        if (U.num(v.object, "patch_size")) |x| c.patch = @intFromFloat(x);
++        if (U.num(v.object, "rope_theta")) |x| c.theta = x;
++        if (U.num(v.object, "downsample_ratio")) |x| c.ratio = @intFromFloat(x);
++        if (U.num(v.object, "max_image_tokens")) |x| c.max_tokens = @intFromFloat(x);
++        if (U.num(v.object, "min_pixels")) |x| c.min_pixels = @intFromFloat(x);
++        if (U.num(v.object, "max_wh_ratio")) |x| c.max_wh_ratio = @intFromFloat(x);
++        if (U.num(root.object, "image_token_id")) |x| c.image_token_id = @intFromFloat(x);
++        try c.check();
++        return c;
++    }
++
++    pub fn check(c: Config) !void {
++        if (c.heads == 0) return error.ZeroHeads;
++        if (c.dim % c.heads != 0 or c.headDim() != 64) return error.UnsupportedVision;
++        if (c.layers == 0 or c.patch == 0 or c.inter == 0) return error.UnsupportedVision;
++        if (c.ratio < 2) return error.LowDownsampleRatio;
++        if (c.max_wh_ratio != null and c.max_wh_ratio.? == 0) return error.ZeroMaxWhRatio;
++    }
++};
++
++pub const Plan = struct { height: u32, width: u32, vit_h: u32, vit_w: u32, llm_h: u32, llm_w: u32 };
++pub const Prepared = struct { pixels: []f32, gh: u32, gw: u32, tokens: u32, hash: u64 };
++pub const Error = picture.Error || error{ OutOfMemory, TooFewTokens };
++
++const tag: u64 = 0x6473_7634_3176;
++
++pub fn llmGrid(gh: u32, gw: u32, ratio: u32) [2]u32 {
++    return .{ (gh + ratio - 1) / ratio, (gw + ratio - 1) / ratio };
++}
++
++pub fn spanTokens(lh: u32, lw: u32) u32 {
++    return lh * (lw + 1) + 2;
++}
++
++pub fn bf16Round(v: f32) u16 {
++    const b: u32 = @bitCast(v);
++    if (std.math.isNan(v)) return 0x7fc0;
++    return @truncate((b + 0x7fff + ((b >> 16) & 1)) >> 16);
++}
++
++fn bf16Value(v: f32) f32 {
++    return @as(f32, @bitCast(@as(u32, bf16Round(v)) << 16));
++}
++
++fn solve(height: f64, width: f64, patch: u32, ratio: u32, max_n: u32) [2]u32 {
++    const r = height / width;
++    const max_w = @sqrt(@as(f64, @floatFromInt(max_n - 2)) / r + 0.25) - 0.5;
++    const max_h = max_w * r;
++    const cell: u32 = patch * ratio;
++    if (max_w < 1.0) return .{ (max_n - 2) / 2 * cell, cell };
++    if (max_h < 1.0) return .{ cell, (max_n - 3) * cell };
++    const c: f64 = @floatFromInt(cell);
++    const beta = @min(@floor(max_w) * c / width, @floor(max_h) * c / height);
++    const p: f64 = @floatFromInt(patch);
++    return .{ @as(u32, @intFromFloat(@floor(height * beta / p))) * patch, @as(u32, @intFromFloat(@floor(width * beta / p))) * patch };
++}
++
++pub fn plan(width_in: u32, height_in: u32, cfg: Config) Plan {
++    var w: f64 = @floatFromInt(width_in);
++    var h: f64 = @floatFromInt(height_in);
++    if (cfg.max_wh_ratio) |r| if (w > h * @as(f64, @floatFromInt(r))) {
++        w = h * @as(f64, @floatFromInt(r));
++    };
++    if (w * h > 0 and w * h < @as(f64, @floatFromInt(cfg.min_pixels))) {
++        const ratio = @sqrt(@as(f64, @floatFromInt(cfg.min_pixels)) / (w * h));
++        w = @floatFromInt(@as(u64, @intFromFloat(w * ratio)));
++        h = @floatFromInt(@as(u64, @intFromFloat(h * ratio)));
++    }
++    const p = cfg.patch;
++    var bw: u32 = @as(u32, @intFromFloat(@ceil(w / @as(f64, @floatFromInt(p))))) * p;
++    var bh: u32 = @as(u32, @intFromFloat(@ceil(h / @as(f64, @floatFromInt(p))))) * p;
++    var g = llmGrid(bh / p, bw / p, cfg.ratio);
++    if (spanTokens(g[0], g[1]) > cfg.max_tokens) {
++        const s = solve(h, w, p, cfg.ratio, cfg.max_tokens);
++        bh = s[0];
++        bw = s[1];
++        g = llmGrid(bh / p, bw / p, cfg.ratio);
++    }
++    return .{ .height = bh, .width = bw, .vit_h = bh / p, .vit_w = bw / p, .llm_h = g[0], .llm_w = g[1] };
++}
++
++pub fn roundEven(x: f64) u32 {
++    const f = @floor(x);
++    const d = x - f;
++    const i: u32 = @intFromFloat(f);
++    if (d > 0.5) return i + 1;
++    if (d < 0.5) return i;
++    return if (i % 2 == 0) i else i + 1;
++}
++
++pub fn contain(w: u32, h: u32, bw: u32, bh: u32) [2]u32 {
++    const im: f64 = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(h));
++    const dest: f64 = @as(f64, @floatFromInt(bw)) / @as(f64, @floatFromInt(bh));
++    if (im == dest) return .{ bw, bh };
++    if (im > dest) {
++        const nh = @max(1, roundEven(@as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(w)) * @as(f64, @floatFromInt(bw))));
++        return .{ bw, if (nh != bh) nh else bh };
++    }
++    const nw = @max(1, roundEven(@as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(h)) * @as(f64, @floatFromInt(bh))));
++    return .{ if (nw != bw) nw else bw, bh };
++}
++
++pub fn padOffset(gap: u32) u32 {
++    return roundEven(@as(f64, @floatFromInt(gap)) * 0.5);
++}
++
++pub fn patches(rgb: []const u8, height: u32, width: u32, p: u32, out: []f32) void {
++    const nh = height / p;
++    const nw = width / p;
++    std.debug.assert(rgb.len == @as(usize, height) * width * 3);
++    std.debug.assert(out.len == @as(usize, nh) * nw * 3 * p * p);
++    const pp: usize = @as(usize, p) * p;
++    for (0..nh) |py| {
++        for (0..nw) |px| {
++            const dst = out[(py * nw + px) * 3 * pp ..][0 .. 3 * pp];
++            for (0..p) |dy| {
++                const y = py * p + dy;
++                for (0..p) |dx| {
++                    const x = px * p + dx;
++                    const src = rgb[(y * width + x) * 3 ..][0..3];
++                    for (0..3) |c| {
++                        const norm: f32 = (@as(f32, @floatFromInt(src[c])) / 255.0 - 0.5) / 0.5;
++                        dst[c * pp + dy * p + dx] = bf16Value(norm);
++                    }
++                }
++            }
++        }
++    }
++}
++
++pub fn prepare(io: std.Io, gpa: std.mem.Allocator, bytes: []const u8, max_tokens: u32, cfg: Config) Error!Prepared {
++    var c = cfg;
++    c.max_tokens = @min(max_tokens, cfg.max_tokens);
++    if (c.max_tokens < 5) return error.TooFewTokens;
++    var src = try picture.decode(io, gpa, bytes);
++    defer src.deinit(gpa);
++    const pl = plan(@intCast(src.width), @intCast(src.height), c);
++    const canvas = try gpa.alloc(u8, @as(usize, pl.height) * pl.width * 3);
++    defer gpa.free(canvas);
++    const view = picture.resample.View.of(src.pixels, src.width, src.height);
++    if (c.max_wh_ratio) |r| if (src.width >= @as(usize, r) * src.height) {
++        try picture.resample.into(gpa, .pillow, view, pl.width, pl.height, canvas);
++        return finish(gpa, canvas, pl, bytes, c);
++    };
++    const fit = contain(@intCast(src.width), @intCast(src.height), pl.width, pl.height);
++    @memset(canvas, 127);
++    const resized = try gpa.alloc(u8, @as(usize, fit[0]) * fit[1] * 3);
++    defer gpa.free(resized);
++    try picture.resample.into(gpa, .pillow, view, fit[0], fit[1], resized);
++    const x0: usize = if (fit[0] != pl.width) padOffset(pl.width - fit[0]) else 0;
++    const y0: usize = if (fit[0] == pl.width and fit[1] != pl.height) padOffset(pl.height - fit[1]) else 0;
++    for (0..fit[1]) |y| @memcpy(canvas[((y0 + y) * pl.width + x0) * 3 ..][0 .. fit[0] * 3], resized[y * fit[0] * 3 ..][0 .. fit[0] * 3]);
++    return finish(gpa, canvas, pl, bytes, c);
++}
++
++fn finish(gpa: std.mem.Allocator, canvas: []const u8, pl: Plan, bytes: []const u8, c: Config) Error!Prepared {
++    const px = try gpa.alloc(f32, @as(usize, pl.vit_h) * pl.vit_w * c.patchValues());
++    patches(canvas, pl.height, pl.width, c.patch, px);
++    const grid = [2]u32{ pl.vit_h, pl.vit_w };
++    return .{ .pixels = px, .gh = pl.vit_h, .gw = pl.vit_w, .tokens = spanTokens(pl.llm_h, pl.llm_w), .hash = picture.identity.withGrid(picture.identity.ofBytes(tag, bytes), grid) };
++}
++
++test "vision_prep: config parse and virtual id bounds" {
++    const a = std.testing.allocator;
++    const cfg = (try Config.parse(a, "{\"image_token_id\":129264,\"vision_config\":{\"num_hidden_layers\":32,\"hidden_size\":1024,\"num_attention_heads\":16,\"intermediate_size\":2816,\"patch_size\":14,\"rope_theta\":10000,\"downsample_ratio\":3,\"max_image_tokens\":1024,\"min_pixels\":295936,\"max_wh_ratio\":null}}", 5120)).?;
++    try std.testing.expectEqual(@as(u32, 129264), cfg.image_token_id);
++    try std.testing.expectEqual(@as(u32, 1024), cfg.max_tokens);
++    try std.testing.expectEqual(@as(?u32, null), cfg.max_wh_ratio);
++    const v0 = vid(0x123456789abcdef0, 0);
++    const v1 = vid(0x123456789abcdef0, 1);
++    try std.testing.expect(isVid(v0) and v0 <= VLIMIT);
++    try std.testing.expect(isVid(v1) and v1 <= VLIMIT and v0 != v1);
++    try std.testing.expect(!isVid(129264));
++}
+diff --git a/zig/src/families/deepseek_v41/vision_rows.zig b/zig/src/families/deepseek_v41/vision_rows.zig
+new file mode 100644
+index 00000000..37680d7a
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_rows.zig
+@@ -0,0 +1,494 @@
++//! DeepSeek-V4.1 CUDA vision rows, virtual id substitution, LRU span cache, and forward hooks (`TF_DSV41_IMAGES=native`).
++//! Ported from Jay Leaton (jayleaton/deepseek-v41-tensorfold-spark) onto ashhart/TensorFold @ 0d6f7697.
++const std = @import("std");
++const cuda = @import("cuda");
++const api = @import("engine_api");
++const lanes = @import("lanes");
++const fwd = @import("forward.zig");
++const hooks = @import("forward_hooks.zig");
++const run = @import("run.zig");
++const calls = @import("block_calls.zig");
++const load = @import("cuda_weights.zig");
++const pack_mod = @import("pack.zig");
++const buffers = @import("buffers.zig");
++const image_opts = @import("image_opts.zig");
++const vision_plan = @import("vision_plan.zig");
++const vision_prep = @import("vision_prep.zig");
++const tower_mod = @import("vision_tower.zig");
++
++const log = std.log.scoped(.dsv41);
++const Allocator = std.mem.Allocator;
++
++pub const isVid = vision_prep.isVid;
++pub const hasImage = image_opts.hasImage;
++
++pub const hooks_table: hooks.Vision = .{
++    .fill = fillHook,
++    .checkWindow = checkWindow,
++    .keep = keep,
++    .split = splitRows,
++};
++
++pub const SlotImage = struct {
++    at: u32,
++    tokens: u32,
++    vit_h: u32,
++    vit_w: u32,
++    llm_h: u32,
++    llm_w: u32,
++    hash: u64,
++    patches: []u16, // bf16 [vit_h * vit_w * 3 * patch * patch]
++    vids: []u32, // [tokens]
++};
++
++const CachedSpan = struct { buf: cuda.DeviceBuffer, stamp: u64 };
++const Loc = struct { img: *const SlotImage, idx: u32, refs: u32 };
++
++pub const Rows = struct {
++    gpa: Allocator,
++    io: std.Io,
++    d: *const cuda.Driver,
++    cfg: vision_prep.Config,
++    tower: *tower_mod.Tower,
++    mutex: std.Io.Mutex = .init,
++    slots: [16]?[]SlotImage = @splat(null),
++    where: std.AutoHashMapUnmanaged(u32, Loc) = .empty,
++    spans: std.AutoHashMapUnmanaged(u64, CachedSpan) = .empty,
++    span_bytes: usize = 0,
++    cap: usize,
++    clock: u64 = 0,
++    patches: ?cuda.DeviceBuffer = null,
++    uncached: ?cuda.DeviceBuffer = null,
++
++    pub fn init(gpa: Allocator, io: std.Io, d: *const cuda.Driver, cfg: vision_prep.Config, tower: *tower_mod.Tower) Rows {
++        const cap_mib = envUsize("TF_DSV41_VISION_CACHE_MB") orelse 128;
++        return .{ .gpa = gpa, .io = io, .d = d, .cfg = cfg, .tower = tower, .cap = cap_mib << 20 };
++    }
++
++    pub fn deinit(r: *Rows) void {
++        for (0..r.slots.len) |s| r.clearSlot(@intCast(s));
++        r.where.deinit(r.gpa);
++        var sit = r.spans.valueIterator();
++        while (sit.next()) |e| e.buf.free();
++        r.spans.deinit(r.gpa);
++        if (r.patches) |*p| p.free();
++        if (r.uncached) |*u| u.free();
++    }
++
++    pub fn fromOpaque(ptr: *anyopaque) *Rows {
++        return @ptrCast(@alignCast(ptr));
++    }
++
++    pub fn hasSlotImages(r: *const Rows, slot: u32) bool {
++        return slot < r.slots.len and r.slots[slot] != null;
++    }
++
++    pub fn clearSlot(r: *Rows, slot: u32) void {
++        if (slot >= r.slots.len) return;
++        r.mutex.lockUncancelable(r.io);
++        defer r.mutex.unlock(r.io);
++        r.clearSlotLocked(slot);
++    }
++
++    fn clearSlotLocked(r: *Rows, slot: u32) void {
++        const imgs = r.slots[slot] orelse return;
++        r.slots[slot] = null;
++        for (imgs) |*im| {
++            for (im.vids) |v| {
++                const e = r.where.getPtr(v) orelse continue;
++                if (e.refs <= 1) {
++                    _ = r.where.remove(v);
++                } else {
++                    e.refs -= 1;
++                    if (e.img == im) e.img = r.otherHolderLocked(im.hash) orelse e.img;
++                }
++            }
++        }
++        for (imgs) |*im| {
++            r.gpa.free(im.patches);
++            r.gpa.free(im.vids);
++        }
++        r.gpa.free(imgs);
++    }
++
++    fn otherHolderLocked(r: *Rows, hash: u64) ?*const SlotImage {
++        for (r.slots) |maybe| {
++            const imgs = maybe orelse continue;
++            for (imgs) |*im| if (im.hash == hash) return im;
++        }
++        return null;
++    }
++
++    /// Stage a request's prepared images for `slot`, deriving deterministic virtual ids and BF16 patches.
++    pub fn setSlotImages(r: *Rows, slot: u32, images: []const lanes.stream.Image) !void {
++        if (slot >= r.slots.len) return error.Slots;
++        r.mutex.lockUncancelable(r.io);
++        defer r.mutex.unlock(r.io);
++        r.clearSlotLocked(slot);
++        if (images.len == 0) return;
++
++        const out = try r.gpa.alloc(SlotImage, images.len);
++        var done: usize = 0;
++        errdefer {
++            for (out[0..done]) |*im| {
++                r.gpa.free(im.patches);
++                r.gpa.free(im.vids);
++            }
++            r.gpa.free(out);
++        }
++
++        const pvals: usize = r.cfg.patchValues();
++        for (images, out) |im, *dst| {
++            const g = vision_prep.llmGrid(im.gh, im.gw, r.cfg.ratio);
++            const expected_tokens = vision_prep.spanTokens(g[0], g[1]);
++            if (im.tokens != expected_tokens) return error.BadImageSpan;
++            const np: usize = @as(usize, im.gh) * im.gw * pvals;
++            if (im.pixels.len != np) return error.BadImagePatches;
++
++            const patches = try r.gpa.alloc(u16, np);
++            errdefer r.gpa.free(patches);
++            for (im.pixels, patches) |fv, *bv| bv.* = vision_prep.bf16Round(fv);
++
++            const vids = try r.gpa.alloc(u32, im.tokens);
++            errdefer r.gpa.free(vids);
++            for (vids, 0..) |*v, k| v.* = vision_prep.vid(im.hash, @intCast(k));
++
++            dst.* = .{
++                .at = im.at,
++                .tokens = im.tokens,
++                .vit_h = im.gh,
++                .vit_w = im.gw,
++                .llm_h = g[0],
++                .llm_w = g[1],
++                .hash = im.hash,
++                .patches = patches,
++                .vids = vids,
++            };
++            done += 1;
++        }
++
++        var indexed_imgs: usize = 0;
++        errdefer {
++            for (out[0..indexed_imgs]) |*im| {
++                for (im.vids) |v| {
++                    if (r.where.getPtr(v)) |e| {
++                        if (e.refs <= 1) _ = r.where.remove(v) else e.refs -= 1;
++                    }
++                }
++            }
++        }
++        for (out) |*im| {
++            for (im.vids, 0..) |v, k| {
++                const got = try r.where.getOrPut(r.gpa, v);
++                if (got.found_existing) {
++                    got.value_ptr.refs += 1;
++                } else {
++                    got.value_ptr.* = .{ .img = im, .idx = @intCast(k), .refs = 1 };
++                }
++            }
++            indexed_imgs += 1;
++        }
++        r.slots[slot] = out;
++    }
++
++    /// Replace image placeholder spans in `ids` with this slot's deterministic virtual ids.
++    /// Returns `ids` untouched when `slot` has no staged images.
++    pub fn rewriteIds(r: *Rows, slot: u32, ids: []const u32, scratch: *std.ArrayList(u32)) ![]const u32 {
++        if (slot >= r.slots.len) return ids;
++        r.mutex.lockUncancelable(r.io);
++        defer r.mutex.unlock(r.io);
++        const imgs = r.slots[slot] orelse return ids;
++        scratch.clearRetainingCapacity();
++        try scratch.appendSlice(r.gpa, ids);
++        for (imgs) |im| {
++            const start: usize = im.at;
++            const end: usize = start + im.tokens;
++            if (end > scratch.items.len) return error.BadImageSpan;
++            @memcpy(scratch.items[start..end], im.vids);
++        }
++        return scratch.items;
++    }
++
++    fn spanOf(r: *Rows, s: cuda.Stream, img: *const SlotImage) !u64 {
++        r.clock += 1;
++        if (r.spans.getPtr(img.hash)) |e| {
++            e.stamp = r.clock;
++            return e.buf.ptr;
++        }
++        const D: usize = r.tower.shape.out;
++        const bytes = @as(usize, img.tokens) * D * 2;
++        const np_bytes = img.patches.len * 2;
++        if (r.patches == null or r.patches.?.len < np_bytes) {
++            if (r.patches) |*p| {
++                try s.synchronize();
++                p.free();
++            }
++            r.patches = try cuda.DeviceBuffer.alloc(r.d, np_bytes);
++        }
++        try r.patches.?.uploadAsync(0, std.mem.sliceAsBytes(img.patches), s.handle);
++
++        if (r.cap == 0 or bytes > r.cap) {
++            if (r.uncached == null or r.uncached.?.len < bytes) {
++                if (r.uncached) |*u| {
++                    try s.synchronize();
++                    u.free();
++                }
++                r.uncached = try cuda.DeviceBuffer.alloc(r.d, bytes);
++            }
++            try r.tower.span(s, img.vit_h, img.vit_w, img.llm_h, img.llm_w, r.patches.?.ptr, r.uncached.?.ptr);
++            return r.uncached.?.ptr;
++        }
++
++        if (r.span_bytes + bytes > r.cap and r.spans.count() > 0) try s.synchronize();
++        while (r.span_bytes + bytes > r.cap and r.spans.count() > 0) {
++            var oldest: ?u64 = null;
++            var best: u64 = std.math.maxInt(u64);
++            var it = r.spans.iterator();
++            while (it.next()) |e| if (e.value_ptr.stamp < best) {
++                best = e.value_ptr.stamp;
++                oldest = e.key_ptr.*;
++            };
++            var gone = r.spans.fetchRemove(oldest.?).?.value;
++            r.span_bytes -= gone.buf.len;
++            gone.buf.free();
++        }
++        var out = try cuda.DeviceBuffer.alloc(r.d, bytes);
++        errdefer out.free();
++        try r.tower.span(s, img.vit_h, img.vit_w, img.llm_h, img.llm_w, r.patches.?.ptr, out.ptr);
++        try r.spans.put(r.gpa, img.hash, .{ .buf = out, .stamp = r.clock });
++        r.span_bytes += bytes;
++        return out.ptr;
++    }
++
++    pub fn fill(r: *Rows, s: cuda.Stream, ids: []const u32, rows: u64, D: usize) !void {
++        if (D != r.tower.shape.out) return error.VisionWidth;
++        r.mutex.lockUncancelable(r.io);
++        defer r.mutex.unlock(r.io);
++        var i: usize = 0;
++        while (i < ids.len) {
++            if (!isVid(ids[i])) {
++                i += 1;
++                continue;
++            }
++            const loc = r.where.get(ids[i]) orelse {
++                log.err("image rows not held for virtual id {d} (position {d})", .{ ids[i], i });
++                return error.ImageRowsNotHeld;
++            };
++            var j = i + 1;
++            while (j < ids.len and loc.idx + (j - i) < loc.img.tokens and ids[j] == loc.img.vids[loc.idx + (j - i)]) j += 1;
++            const base = try r.spanOf(s, loc.img);
++            const row = D * 2;
++            try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(rows + i * row, base + loc.idx * row, (j - i) * row, s.handle), "cuMemcpyDtoDAsync");
++            i = j;
++        }
++    }
++};
++
++fn fillHook(v: *anyopaque, s: cuda.Stream, ids: []const u32, rows: u64, D: usize) anyerror!void {
++    return Rows.fromOpaque(v).fill(s, ids, rows, D);
++}
++
++pub fn checkWindow(ids: []const u32) anyerror!void {
++    if (hasImage(ids)) return error.ImageInWindow;
++}
++
++/// Glue "image_keep": fp32 [n], 0.0 at image positions, 1.0 elsewhere (keeps Engram off image rows).
++pub fn keep(f: *fwd.Forward, r: *run.Runner, c: *const calls.Call) anyerror!void {
++    const t = c.args[0].arg.t;
++    const n = f.ids.len;
++    if (@as(usize, @intCast(t.shape[0])) != n) return error.BadGlue;
++    const host = try f.gpa.alloc(f32, n);
++    defer f.gpa.free(host);
++    for (f.ids, host) |id, *k| k.* = if (isVid(id)) 0.0 else 1.0;
++    try r.stream.synchronize();
++    try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = try r.tensorAddr(t), .len = 4 * n }, 0, std.mem.sliceAsBytes(host));
++}
++
++/// Glue "image_split" / "image_merge": partition image rows vs text rows for separate bias_vl MoE routing.
++pub fn splitRows(f: *fwd.Forward, r: *run.Runner, c: *const calls.Call, merge: bool) anyerror!void {
++    const whole = if (merge) c.args[2].arg.t else c.args[0].arg.t;
++    const img = if (merge) c.args[0].arg.t else c.args[1].arg.t;
++    const txt = if (merge) c.args[1].arg.t else c.args[2].arg.t;
++    const n = f.ids.len;
++    if (@as(usize, @intCast(whole.shape[0])) != n) return error.BadGlue;
++    const row: usize = @as(usize, @intCast(whole.shape[1])) * 2;
++    const wa = try r.tensorAddr(whole);
++    const ia = try r.tensorAddr(img);
++    const ta: u64 = if (txt.shape[0] > 0) try r.tensorAddr(txt) else 0;
++    var at: usize = 0;
++    var ni: usize = 0;
++    var nt: usize = 0;
++    while (at < n) {
++        const image = isVid(f.ids[at]);
++        var end = at + 1;
++        while (end < n and isVid(f.ids[end]) == image) end += 1;
++        const k = end - at;
++        const part = if (image) ia + ni * row else ta + nt * row;
++        const dst = if (merge) wa + at * row else part;
++        const src = if (merge) part else wa + at * row;
++        try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(dst, src, k * row, r.stream.handle), "cuMemcpyDtoDAsync");
++        if (image) ni += k else nt += k;
++        at = end;
++    }
++    if (ni != @as(usize, @intCast(img.shape[0])) or nt != @as(usize, @intCast(@max(txt.shape[0], 0)))) return error.BadGlue;
++}
++
++/// Boot phase 1 (before buffer plan, every rank): set `f.images` and load `L<i>.moe.bias_vl` when enabled.
++pub fn bootPlan(gpa: Allocator, io: std.Io, f: *fwd.Forward, pack: *const pack_mod.Pack, d: *const cuda.Driver, w: *load.Weights) !void {
++    const on = try @import("sys").environment.read(u64, "TF_DSV41_IMAGES", 0) == 1;
++    if (!on) return;
++    f.images = true;
++    if (try @import("env_validate.zig").imageBiasEnv()) {
++        try loadBiasVl(gpa, io, f, pack, d, w);
++        f.image_bias = true;
++    }
++}
++
++/// Boot phase 2 (after `runner.bind`, every rank): confirm every image buffer role is bound.
++pub fn checkPlan(f: *fwd.Forward, plan: *const buffers.Plan) !void {
++    if (!f.images) return;
++    var arena = std.heap.ArenaAllocator.init(f.gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const role = try vision_plan.missing(a, f.cfg, f.widths, f.opts, try f.backbone(a), f.opts.prefill_rows, f.image_bias, plan) orelse return;
++    log.err("images: the buffer plan has no {s} for an image segment (images were switched on after the plan was built)", .{role});
++    return error.ImagesUnplanned;
++}
++
++/// Boot phase 3 (rank 0 only): parse `vision_config`, load BF16 vision tower + aligner, attach `f.vision`.
++pub fn bootTower(gpa: Allocator, io: std.Io, f: *fwd.Forward, pack: *const pack_mod.Pack, pack_dir: []const u8, d: *const cuda.Driver, rank: u32) !void {
++    if (!f.images or rank != 0) return;
++    const cfg = readVisionConfig(gpa, io, pack_dir, f.cfg.hidden) catch |err| blk: {
++        log.warn("images: falling back to default DeepSeek-V4.1 vision_config ({t})", .{err});
++        break :blk vision_prep.Config{ .out_dim = f.cfg.hidden };
++    };
++    const t = try tower_mod.Tower.load(gpa, io, d, pack, tower_mod.Shape.fromConfig(cfg));
++    errdefer t.deinit();
++    const r = try gpa.create(Rows);
++    r.* = Rows.init(gpa, io, d, cfg, t);
++    f.vision = r;
++    log.info("images (TF_DSV41_IMAGES=native): tower {d:.2} GB on rank 0, cache {d} MiB; image routing bias {s}", .{
++        @as(f64, @floatFromInt(t.bytes)) / 1e9,
++        r.cap >> 20,
++        if (f.image_bias) "loaded" else "MISSING (TF_DSV41_BIAS_VL unset): image rows route with the text bias",
++    });
++}
++
++pub fn deinit(f: *fwd.Forward) void {
++    const ptr = f.vision orelse return;
++    const r = Rows.fromOpaque(ptr);
++    const t = r.tower;
++    r.deinit();
++    r.gpa.destroy(r);
++    t.deinit();
++    f.vision = null;
++}
++
++fn readVisionConfig(gpa: Allocator, io: std.Io, pack_dir: []const u8, out_dim: u32) !vision_prep.Config {
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const path = try std.fs.path.join(a, &.{ pack_dir, "config.json" });
++    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 22));
++    return (try vision_prep.Config.parse(a, text, out_dim)) orelse error.NoVisionConfig;
++}
++
++fn loadBiasVl(gpa: Allocator, io: std.Io, f: *fwd.Forward, pack: *const pack_mod.Pack, d: *const cuda.Driver, w: *load.Weights) !void {
++    const raw = @import("sys").environment.rawText("TF_DSV41_BIAS_VL") orelse "";
++    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
++    var ext_pack: ?pack_mod.Pack = null;
++    defer if (ext_pack) |*p| p.deinit();
++    const src: *const pack_mod.Pack = if (trimmed.len > 0 and !std.mem.eql(u8, trimmed, "1") and !std.mem.eql(u8, trimmed, "0")) blk: {
++        ext_pack = pack_mod.Pack.open(gpa, io, trimmed) catch null;
++        break :blk if (ext_pack) |*p| p else pack;
++    } else pack;
++    const label = if (ext_pack != null) trimmed else "model pack";
++
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var n: usize = 0;
++    for (try f.backbone(a)) |L| {
++        const E = f.cfg.expertsOf(L).count;
++        const name = try std.fmt.allocPrint(a, "layers.{d}.ffn.gate.bias_vl", .{L});
++        const info = src.get(name) orelse {
++            log.err("{s}: missing {s} (required when TF_DSV41_BIAS_VL is enabled)", .{ label, name });
++            return error.MissingBiasVl;
++        };
++        if (info.rank != 1 or info.shape[0] != E) return error.BiasVlShape;
++        const bytes_in = try a.alloc(u8, @intCast(info.nbytes));
++        try src.read(io, info, .{ .offset = 0, .len = info.nbytes }, bytes_in);
++        const vals = try a.alloc(f32, E);
++        switch (info.dtype) {
++            .f32 => @memcpy(std.mem.sliceAsBytes(vals), bytes_in[0 .. 4 * E]),
++            .bf16 => for (vals, 0..) |*x, i| {
++                x.* = @bitCast(@as(u32, std.mem.readInt(u16, bytes_in[2 * i ..][0..2], .little)) << 16);
++            },
++            else => return error.BiasVlDtype,
++        }
++        const bytes = std.mem.sliceAsBytes(vals);
++        var sha: [32]u8 = undefined;
++        std.crypto.hash.sha2.Sha256.hash(bytes, &sha, .{});
++        var buf = try cuda.DeviceBuffer.fromHost(d, bytes);
++        errdefer buf.free();
++        try w.bufs.append(w.gpa, buf);
++        var shape: [4]usize = @splat(1);
++        shape[0] = E;
++        try w.map.put(w.gpa, try std.fmt.allocPrint(w.gpa, "L{d}.moe.bias_vl", .{L}), .{
++            .ptr = buf.ptr,
++            .len = bytes.len,
++            .kind = .f32,
++            .sha256 = sha,
++            .shape = shape,
++            .rank = 1,
++        });
++        w.bytes += bytes.len;
++        n += 1;
++    }
++    log.info("images: gate.bias_vl of {d} layers from {s} (TF_DSV41_BIAS_VL)", .{ n, label });
++}
++
++/// Server-facing image preprocessor context owned by `Served` on rank 0.
++pub const Prep = struct {
++    io: std.Io,
++    cfg: vision_prep.Config,
++
++    pub fn apiVision(p: *Prep, open_vision: ?api.VisionOpen) api.Vision {
++        const default_max_images: u32 = @intCast(@min(envUsize("TF_DSV41_VISION_MAX_IMAGES") orelse 16, 64));
++        const max_images: u32 = if (open_vision) |v| v.max_images else default_max_images;
++        const image_tokens: u32 = if (open_vision) |v| (if (v.image_tokens_set) v.image_tokens else @max(v.image_tokens, p.cfg.max_tokens)) else @max(@as(u32, 4096), p.cfg.max_tokens);
++        const share: api.ImageShare = if (open_vision) |v| v.image_share else .request;
++        return .{
++            .ctx = p,
++            .prepare = prepareFn,
++            .image_token = p.cfg.image_token_id,
++            .image_tokens = image_tokens,
++            .max_images = max_images,
++            .image_share = share,
++            .explain = explain,
++        };
++    }
++
++    fn prepareFn(ctx: *anyopaque, a: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
++        const p: *const Prep = @ptrCast(@alignCast(ctx));
++        const got = try vision_prep.prepare(p.io, a, bytes, max_tokens, p.cfg);
++        return .{ .pixels = got.pixels, .gh = got.gh, .gw = got.gw, .tokens = got.tokens, .hash = got.hash };
++    }
++
++    fn explain(err: anyerror) ?[]const u8 {
++        return switch (err) {
++            error.TooFewTokens => "the visual-token budget is too small",
++            else => null,
++        };
++    }
++};
++
++fn envUsize(name: [:0]const u8) ?usize {
++    const raw = @import("sys").environment.Process.get(.{}, name) orelse return null;
++    return std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10) catch null;
++}
++
++test "vision_rows: checkWindow rejects virtual ids" {
++    try checkWindow(&.{ 1, 2, 129264 });
++    try std.testing.expectError(error.ImageInWindow, checkWindow(&.{ 1, vision_prep.VBASE + 42 }));
++}
+diff --git a/zig/src/families/deepseek_v41/vision_tower.zig b/zig/src/families/deepseek_v41/vision_tower.zig
+new file mode 100644
+index 00000000..50553d57
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_tower.zig
+@@ -0,0 +1,252 @@
++//! DeepSeek-V4.1 CUDA vision tower on rank 0 (`TF_DSV41_IMAGES=native`):
++//! ViT (patch embed 588 -> 1024, 32 pre-norm blocks with 2D RoPE and full attention, SwiGLU 1024 -> 2816,
++//! final RMSNorm) and 3x3 aligner (9216 -> 5120 -> GELU -> 5120) in BF16 (~0.97 GB), plus span delimiter rows.
++//! Ported from Jay Leaton (jayleaton/deepseek-v41-tensorfold-spark) onto ashhart/TensorFold @ 0d6f7697.
++const std = @import("std");
++const cuda = @import("cuda");
++const pack_mod = @import("pack.zig");
++const vk = @import("dsv41_kernels").vision;
++const lt_mod = cuda.cublaslt;
++const blas_mod = @import("vision_blas.zig");
++const vision_prep = @import("vision_prep.zig");
++
++const log = std.log.scoped(.dsv41);
++const Allocator = std.mem.Allocator;
++
++pub const prefixes = [_][]const u8{ "vision.", "aligner.", "image_start", "image_end", "image_newline" };
++
++pub const Shape = struct {
++    layers: u32 = 32,
++    heads: u32 = 16,
++    dim: u32 = 1024,
++    inter: u32 = 2816,
++    patch: u32 = 14,
++    ratio: u32 = 3,
++    theta: f32 = 10000,
++    out: u32 = 5120,
++    eps: f32 = 1e-6,
++
++    pub fn fromConfig(c: vision_prep.Config) Shape {
++        return .{
++            .layers = c.layers,
++            .heads = c.heads,
++            .dim = c.dim,
++            .inter = c.inter,
++            .patch = c.patch,
++            .ratio = c.ratio,
++            .theta = @floatCast(c.theta),
++            .out = c.out_dim,
++            .eps = c.eps,
++        };
++    }
++};
++
++const epilogue_attr: c_int = 7; // CUBLASLT_MATMUL_DESC_EPILOGUE
++const bias_pointer_attr: c_int = 8; // CUBLASLT_MATMUL_DESC_BIAS_POINTER
++const epilogue_bias: u32 = 4; // CUBLASLT_EPILOGUE_BIAS
++const pref_min_alignment_a: c_int = 5; // CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES (B 6, C 7, D 8)
++
++pub const Tower = struct {
++    gpa: Allocator,
++    d: *const cuda.Driver,
++    shape: Shape,
++    k: vk.Functions,
++    lt: lt_mod.Library,
++    handle: lt_mod.Handle,
++    blas: blas_mod.Blas,
++    workspace: cuda.DeviceBuffer,
++    lt_ws: usize,
++    weights: std.StringHashMapUnmanaged(cuda.DeviceBuffer) = .empty,
++    bytes: u64 = 0,
++    scratch: ?cuda.DeviceBuffer = null,
++
++    pub fn load(gpa: Allocator, io: std.Io, d: *const cuda.Driver, pack: *const pack_mod.Pack, shape: Shape) !*Tower {
++        const t = try gpa.create(Tower);
++        t.* = init(gpa, d, shape) catch |e| {
++            gpa.destroy(t);
++            return e;
++        };
++        errdefer t.deinit();
++        var it = pack.names.iterator();
++        var buf: std.ArrayList(u8) = .empty;
++        defer buf.deinit(gpa);
++        while (it.next()) |e| {
++            const name = e.key_ptr.*;
++            const keep = for (prefixes) |p| {
++                if (std.mem.startsWith(u8, name, p)) break true;
++            } else false;
++            if (!keep) continue;
++            const info = e.value_ptr.*;
++            if (info.dtype != .bf16) return error.VisionDtype;
++            try buf.resize(gpa, @intCast(info.nbytes));
++            try pack.read(io, info, .{ .offset = 0, .len = info.nbytes }, buf.items);
++            var dev = try cuda.DeviceBuffer.fromHost(d, buf.items);
++            errdefer dev.free();
++            const key = try gpa.dupe(u8, name);
++            errdefer gpa.free(key);
++            try t.weights.put(gpa, key, dev);
++            t.bytes += info.nbytes;
++        }
++        if (t.weights.count() == 0) return error.NoVisionTower;
++        log.info("vision tower: {d} tensors, {d:.2} GB on this rank", .{ t.weights.count(), @as(f64, @floatFromInt(t.bytes)) / 1e9 });
++        return t;
++    }
++
++    fn init(gpa: Allocator, d: *const cuda.Driver, shape: Shape) !Tower {
++        var lt = try lt_mod.Library.open();
++        errdefer lt.close();
++        var handle: lt_mod.Handle = null;
++        try lt.check(lt.api.cublasLtCreate(&handle), "cublasLtCreate");
++        errdefer _ = lt.api.cublasLtDestroy(handle);
++        var blas = try blas_mod.Blas.open();
++        errdefer blas.close();
++        const lt_ws = @min(envUsize("CUBLASLT_WORKSPACE_SIZE", 1024) << 10, blas_mod.workspace_bytes);
++        var ks = try vk.Functions.load(d);
++        errdefer ks.unload();
++        const ws = try cuda.DeviceBuffer.alloc(d, blas_mod.workspace_bytes);
++        return .{ .gpa = gpa, .d = d, .shape = shape, .k = ks, .lt = lt, .handle = handle, .blas = blas, .workspace = ws, .lt_ws = lt_ws };
++    }
++
++    pub fn deinit(t: *Tower) void {
++        var it = t.weights.iterator();
++        while (it.next()) |e| {
++            t.gpa.free(e.key_ptr.*);
++            e.value_ptr.free();
++        }
++        t.weights.deinit(t.gpa);
++        if (t.scratch) |*s| s.free();
++        t.workspace.free();
++        t.blas.close();
++        _ = t.lt.api.cublasLtDestroy(t.handle);
++        t.lt.close();
++        t.k.unload();
++        t.gpa.destroy(t);
++    }
++
++    fn w(t: *const Tower, comptime fmt: []const u8, args: anytype) !u64 {
++        var nb: [96]u8 = undefined;
++        const name = try std.fmt.bufPrint(&nb, fmt, args);
++        return (t.weights.get(name) orelse return error.MissingVisionWeight).ptr;
++    }
++
++    fn wOpt(t: *const Tower, comptime fmt: []const u8, args: anytype) ?u64 {
++        var nb: [96]u8 = undefined;
++        const name = std.fmt.bufPrint(&nb, fmt, args) catch return null;
++        return if (t.weights.get(name)) |b| b.ptr else null;
++    }
++
++    /// `F.linear(x [m, k], W [n, k], b)` -> y [m, n] bf16 via cuBLASLt bias epilogue or cuBLAS cublasGemmEx.
++    fn linear(t: *Tower, s: cuda.Stream, x: u64, xt: bool, m: usize, k: usize, wt: u64, bias: ?u64, n: usize, y: u64) !void {
++        const b = bias orelse return t.blas.linear(@ptrCast(s.handle), t.workspace.ptr, x, xt, m, k, wt, n, y);
++        const api = t.lt.api;
++        var desc: lt_mod.MatmulDesc = null;
++        try t.lt.check(api.cublasLtMatmulDescCreate(&desc, lt_mod.compute_32f, .f32), "desc");
++        defer _ = api.cublasLtMatmulDescDestroy(desc);
++        const ta: c_int = @intFromEnum(lt_mod.Op.t);
++        const tb: c_int = @intFromEnum(if (xt) lt_mod.Op.t else lt_mod.Op.n);
++        try t.lt.check(api.cublasLtMatmulDescSetAttribute(desc, lt_mod.desc_transa, &ta, @sizeOf(c_int)), "transa");
++        try t.lt.check(api.cublasLtMatmulDescSetAttribute(desc, lt_mod.desc_transb, &tb, @sizeOf(c_int)), "transb");
++        try t.lt.check(api.cublasLtMatmulDescSetAttribute(desc, epilogue_attr, &epilogue_bias, @sizeOf(u32)), "epilogue");
++        try t.lt.check(api.cublasLtMatmulDescSetAttribute(desc, bias_pointer_attr, &b, @sizeOf(u64)), "bias");
++        var la: lt_mod.Layout = null;
++        var lb: lt_mod.Layout = null;
++        var lc: lt_mod.Layout = null;
++        try t.lt.check(api.cublasLtMatrixLayoutCreate(&la, .bf16, k, n, @intCast(k)), "layout W");
++        defer _ = api.cublasLtMatrixLayoutDestroy(la);
++        if (xt) {
++            try t.lt.check(api.cublasLtMatrixLayoutCreate(&lb, .bf16, m, k, @intCast(m)), "layout X");
++        } else try t.lt.check(api.cublasLtMatrixLayoutCreate(&lb, .bf16, k, m, @intCast(k)), "layout X");
++        defer _ = api.cublasLtMatrixLayoutDestroy(lb);
++        try t.lt.check(api.cublasLtMatrixLayoutCreate(&lc, .bf16, n, m, @intCast(n)), "layout Y");
++        defer _ = api.cublasLtMatrixLayoutDestroy(lc);
++        var pref: lt_mod.Preference = null;
++        try t.lt.check(api.cublasLtMatmulPreferenceCreate(&pref), "pref");
++        defer _ = api.cublasLtMatmulPreferenceDestroy(pref);
++        const limit: u64 = t.lt_ws;
++        try t.lt.check(api.cublasLtMatmulPreferenceSetAttribute(pref, lt_mod.pref_max_workspace_bytes, &limit, @sizeOf(u64)), "workspace");
++        for ([_]u64{ wt, x, y, b }, 0..) |p, i| {
++            const al: u32 = blas_mod.alignment(p);
++            try t.lt.check(api.cublasLtMatmulPreferenceSetAttribute(pref, pref_min_alignment_a + @as(c_int, @intCast(i)), &al, @sizeOf(u32)), "alignment");
++        }
++        var found: [1]lt_mod.Heuristic = undefined;
++        var count: c_int = 0;
++        try t.lt.check(api.cublasLtMatmulAlgoGetHeuristic(t.handle, desc, la, lb, lc, lc, pref, 1, &found, &count), "heuristic");
++        if (count < 1 or found[0].state != 0) return error.NoAlgorithm;
++        const one: f32 = 1;
++        const zero: f32 = 0;
++        try t.lt.check(api.cublasLtMatmul(t.handle, desc, &one, wt, la, x, lb, &zero, y, lc, y, lc, &found[0].algo, t.workspace.ptr, t.lt_ws, s.handle), "matmul");
++    }
++
++    fn grow(t: *Tower, s: cuda.Stream, bytes: usize) !u64 {
++        if (t.scratch == null or t.scratch.?.len < bytes) {
++            if (t.scratch) |*b| {
++                try s.synchronize();
++                b.free();
++            }
++            t.scratch = try cuda.DeviceBuffer.alloc(t.d, bytes);
++        }
++        return t.scratch.?.ptr;
++    }
++
++    /// Encode bf16 device `patches` [vit_h * vit_w, 3 * patch^2] into span rows bf16 [llm_h * (llm_w + 1) + 2, out].
++    pub fn span(t: *Tower, s: cuda.Stream, vit_h: u32, vit_w: u32, llm_h: u32, llm_w: u32, patches: u64, out: u64) !void {
++        const sh = t.shape;
++        const n: usize = @as(usize, vit_h) * vit_w;
++        const D: usize = sh.dim;
++        const I: usize = sh.inter;
++        const r: usize = sh.ratio;
++        const lh = (vit_h + sh.ratio - 1) / sh.ratio;
++        const lw = (vit_w + sh.ratio - 1) / sh.ratio;
++        if (lh != llm_h or lw != llm_w) return error.VisionGrid;
++        const L: usize = @as(usize, lh) * lw;
++        const pdim: usize = 3 * sh.patch * sh.patch;
++        const sizes = [_]usize{ n * D, n * D, n * D, n * 3 * D, 3 * n * D, n * 2 * I, n * I, L * r * r * D, L * sh.out, L * sh.out };
++        var offs: [sizes.len]usize = undefined;
++        var total: usize = 0;
++        for (sizes, &offs) |z, *o| {
++            o.* = total;
++            total += std.mem.alignForward(usize, z * 2, 256);
++        }
++        const base = try t.grow(s, total);
++        const x = base + offs[0];
++        const h = base + offs[1];
++        const o = base + offs[2];
++        const qkv = base + offs[3];
++        const q = base + offs[4];
++        const kk = q + n * D * 2;
++        const v = kk + n * D * 2;
++        const m = base + offs[5];
++        const mm = base + offs[6];
++        const un = base + offs[7];
++        const a1 = base + offs[8];
++        const feats = base + offs[9];
++        const ks = t.k.ops(s);
++        try t.linear(s, patches, false, n, pdim, try t.w("vision.patch_embed.proj.weight", .{}), t.wOpt("vision.patch_embed.proj.bias", .{}), D, x);
++        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D / sh.heads)));
++        const scale_log2: f32 = @floatCast(@as(f64, scale) * std.math.log2e);
++        for (0..sh.layers) |i| {
++            try ks.rms(x, try t.w("vision.blocks.{d}.norm1.weight", .{i}), h, n, D, sh.eps);
++            try t.linear(s, h, false, n, D, try t.w("vision.blocks.{d}.attn.wqkv.weight", .{i}), t.wOpt("vision.blocks.{d}.attn.wqkv.bias", .{i}), 3 * D, qkv);
++            try ks.rope(qkv, q, kk, v, n, vit_w, sh.heads, sh.theta);
++            try ks.attn(q, kk, v, o, n, sh.heads, scale_log2);
++            try t.linear(s, o, false, n, D, try t.w("vision.blocks.{d}.attn.wo.weight", .{i}), t.wOpt("vision.blocks.{d}.attn.wo.bias", .{i}), D, h);
++            try ks.add(x, h, n * D);
++            try ks.rms(x, try t.w("vision.blocks.{d}.norm2.weight", .{i}), h, n, D, sh.eps);
++            try t.linear(s, h, false, n, D, try t.w("vision.blocks.{d}.mlp.w1.weight", .{i}), t.wOpt("vision.blocks.{d}.mlp.w1.bias", .{i}), 2 * I, m);
++            try ks.siluMul(m, mm, n, I);
++            try t.linear(s, mm, false, n, I, try t.w("vision.blocks.{d}.mlp.w2.weight", .{i}), t.wOpt("vision.blocks.{d}.mlp.w2.bias", .{i}), D, h);
++            try ks.add(x, h, n * D);
++        }
++        try ks.rms(x, try t.w("vision.norm.weight", .{}), h, n, D, sh.eps);
++        try ks.unfold(h, un, vit_h, vit_w, D, r, L);
++        try t.linear(s, un, true, L, r * r * D, try t.w("aligner.w1.weight", .{}), t.wOpt("aligner.w1.bias", .{}), sh.out, a1);
++        try ks.gelu(a1, L * sh.out);
++        try t.linear(s, a1, false, L, sh.out, try t.w("aligner.w2.weight", .{}), t.wOpt("aligner.w2.bias", .{}), sh.out, feats);
++        try ks.span(feats, try t.w("image_start", .{}), try t.w("image_newline", .{}), try t.w("image_end", .{}), out, lh, lw, sh.out);
++    }
++};
++
++fn envUsize(name: [:0]const u8, default: usize) usize {
++    const raw = @import("sys").environment.Process.get(.{}, name) orelse return default;
++    return std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10) catch default;
++}

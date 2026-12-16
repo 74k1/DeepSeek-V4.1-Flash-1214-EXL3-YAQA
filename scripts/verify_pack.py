@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify (and fix minor naming quirks on) a finished EXL3 pack against TensorFold fa8853a0's exact schema.
+"""Verify (and fix minor naming quirks on) a finished EXL3 pack against TensorFold Zig's exact schema.
 
 Checks EVERY contract from `engine/zig/zig/src/families/deepseek_v41/{names.zig,plan.zig,projection.zig}`:
   1. Fixes `mtp.*.markov_head.markov_w1/w2.weight` -> `markov_head.embed/head.weight` if needed.
@@ -251,7 +251,7 @@ def run_smoke_test(pack_dir: Path, base_dir: Path, exl3_repo: Path) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Verify EXL3 pack for TensorFold fa8853a0 + run smoke test")
+    ap = argparse.ArgumentParser(description="Verify EXL3 pack for TensorFold Zig + run smoke test")
     ap.add_argument("--pack-dir", type=Path, required=True)
     ap.add_argument("--base-dir", type=Path, required=True)
     ap.add_argument("--exl3-repo", type=Path, default=None)

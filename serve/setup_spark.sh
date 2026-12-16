@@ -69,7 +69,7 @@ if ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
   if [[ "${SKIP_BUILD}" == "1" ]]; then
     echo "WARNING: Docker image '${IMAGE}' not found locally (--skip-build set)."
   else
-    echo "Building ${IMAGE} from vanilla ashhart/TensorFold @ ${TENSORFOLD_REV:-0d6f769775afd2e66896eb1081b59c7a1318155c} + patches/tensorfold/01..08..."
+    echo "Building ${IMAGE} from vanilla ashhart/TensorFold @ ${TENSORFOLD_REV:-0d6f769775afd2e66896eb1081b59c7a1318155c} + patches/tensorfold/01..11..."
     docker build -f "${SCRIPT_DIR}/Dockerfile" -t "${IMAGE}" "${ROOT_DIR}"
   fi
 fi
@@ -109,13 +109,16 @@ if [[ "${WITH_ABLIT}" == "1" ]]; then
   ABLIT_OUT="${ABLIT_MODEL_DIR:-${DATA_ROOT}/models/ablit}"
   mkdir -p "${ABLIT_SRC}" "${ABLIT_OUT}"
   hf_dl "${HF_ABLIT_REPO}" "${HF_ABLIT_REVISION}" "${ABLIT_SRC}"
-  if [[ -f "${ABLIT_SRC}/SHA256SUMS" ]]; then
-    (cd "${ABLIT_SRC}" && sha256sum -c SHA256SUMS)
+  # ABLIT_OVERLAY_FILE selects a v2 variant (default: r1_a2/exl3_wo_b_l10_35.safetensors).
+  ABLIT_REL="${ABLIT_OVERLAY_FILE:-r1_a2/exl3_wo_b_l10_35.safetensors}"
+  ABLIT_OV_DIR="${ABLIT_SRC}/$(dirname "${ABLIT_REL}")"
+  if [[ -f "${ABLIT_OV_DIR}/SHA256SUMS" ]]; then
+    (cd "${ABLIT_OV_DIR}" && sha256sum -c SHA256SUMS)
   fi
-  python3 "${ABLIT_SRC}/apply_wo_b_graft.py" \
+  python3 "${ABLIT_OV_DIR}/apply_wo_b_graft.py" \
     --src "${MODEL_DIR}" \
     --dst "${ABLIT_OUT}" \
-    --wo-b "${ABLIT_SRC}/exl3_wo_b_l10_35.safetensors"
+    --wo-b "${ABLIT_SRC}/${ABLIT_REL}"
   echo "Grafted abliterated 1214 pack ready at ${ABLIT_OUT}."
   echo "Set ABLIT_MODEL_DIR=${ABLIT_OUT} in ${CONFIG} to serve stock and -Ablit simultaneously."
 fi

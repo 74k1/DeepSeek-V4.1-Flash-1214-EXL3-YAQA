@@ -81,7 +81,7 @@ def build_yaml(layers_25: list[int], target_bpw: float = 2.86) -> str:
         '  "layers.0.attn.wq_a": 6',
         '  "layers.0.attn.wkv": 6',
         "",
-        "  # CSA2 KV compressor & lightning indexer (indexer.wk patched to EXL3 8 bpw for TensorFold fa8853a0)",
+        "  # CSA2 KV compressor & lightning indexer (indexer.wk patched to EXL3 8 bpw for TensorFold Zig)",
         '  "layers.*.attn.compressor.wkv": 5',
         '  "layers.*.attn.compressor.wgate": 5',
         '  "layers.*.attn.indexer.wq_b": 5',

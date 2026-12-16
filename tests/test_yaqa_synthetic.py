@@ -132,7 +132,7 @@ def main() -> None:
     populate_synthetic(model, device)
     model.to(device)
 
-    collector = yaqa.SmartYaqaCollector(model, device, collect_full_w2_shared=True)
+    collector = yaqa.SmartYaqaCollector(model, device, collect_hout=True)
 
     # 1. Checkpointed forward + backward (exact Stage 1 path)
     ids = torch.randint(0, args.vocab_size, (1, 16), device=device)
@@ -162,8 +162,73 @@ def main() -> None:
         assert (out_dir / "layers.1.engram.wkv.safetensors").exists()
         assert (out_dir / "layers.2.attn.compressor.wkv.safetensors").exists()
         assert (out_dir / "layers.0.ffn.hout_w2.safetensors").exists()
+        hin = yaqa.load_file(str(out_dir / "layers.0.attn.wo_b.hin.safetensors"))
+        wo_b_in = args.o_groups * args.o_lora_rank
+        assert hin["H"].shape == (wo_b_in, wo_b_in), f"wo_b Hin shape {hin['H'].shape}"
+        assert int(hin["count"].item()) > 0 and int(hin["packed"].item()) == 0
+        assert torch.isfinite(hin["H"]).all() and hin["H"].diagonal().sum() > 0
 
-    # 3. Short prompt (< compress_ratio) & normal prompt without checkpoint (ablit path)
+        # hin-only collector: forward pass only, no output Hessians, same Hin content
+        hc = yaqa.SmartYaqaCollector(model, device, collect_hout=False)
+        assert not hc.full_hout and not hc.diag_hout and hc.hin_wob
+        with torch.no_grad():
+            for slen in (3, 7):
+                s_ids = torch.randint(0, args.vocab_size, (1, slen), device=device)
+                s_eh = torch.randint(0, 64, (1, slen, 1, 2), device=device)
+                model.forward_logits(s_ids, s_eh, use_checkpoint=False)
+        assert hc.hin_counts[next(iter(hc.hin_wob))] == 10
+        hin_dir = out_dir / "hin_only"
+        hc.clear_hooks()
+        hc.save_hin(hin_dir)
+        assert (hin_dir / "layers.0.attn.wo_b.hin.safetensors").exists()
+        assert not (hin_dir / "layer_sensitivity.json").exists()
+
+    # 3. Refusal basis + norm-preserving projection: rank 1 is the outer-product form, higher ranks
+    #    span it, and both remove the subspace while keeping column norms
+    torch.manual_seed(7)
+    dim, n = 64, 24
+    a_safe = torch.randn(n, dim, dtype=torch.float64)
+    a_harm = a_safe + 0.5 + torch.randn(n, dim, dtype=torch.float64) * 0.1
+    unit, basis = yaqa.refusal_directions(a_harm, a_safe, 4)
+    assert torch.allclose(unit.norm(), torch.tensor(1.0, dtype=torch.float64))
+    assert basis.shape == (4, dim)
+    assert torch.allclose(basis @ basis.T, torch.eye(4, dtype=torch.float64), atol=1e-6), "basis not orthonormal"
+    assert torch.allclose(basis[0], unit, atol=1e-6) or torch.allclose(basis[0], -unit, atol=1e-6)
+    import build_ablit_overlay as ablit  # noqa: E402
+
+    w = torch.randn(dim, 32, dtype=torch.float64)
+    for b in (unit, basis):
+        w_abl = ablit.norm_preserving_abliterate(w, b, alpha=1.0)
+        assert torch.allclose(w.float().norm(dim=0), w_abl.norm(dim=0), atol=1e-6), "column norms not preserved"
+        assert torch.allclose(b.float() @ w_abl, torch.zeros(b.shape[0], 32), atol=1e-6), "subspace not removed"
+    w_rank1 = ablit.norm_preserving_abliterate(w, unit, 1.0)
+    wf = w.float()
+    removed = wf - torch.outer(unit.float(), unit.float() @ wf)
+    expected = removed * (wf.norm(dim=0) / removed.norm(dim=0))
+    assert torch.allclose(w_rank1, expected, atol=1e-5), "rank-1 projection drifted from the Arditi outer-product form"
+    assert yaqa.separation(a_harm, a_safe, unit) > 3.0, "shifted harmful set should separate from harmless"
+
+    # Projected abliteration: the basis must be orthogonal to the harmless mean and still orthonormal
+    mean_safe = a_safe.mean(0).float()
+    fake = {
+        "layers.0.refusal_dir": unit.float(),
+        "layers.0.refusal_basis": basis.float(),
+        "layers.0.refusal_dir_nothink": unit.float(),
+        "layers.0.mean_safe": mean_safe,
+    }
+    u = mean_safe / mean_safe.norm()
+    for rk in (1, 4):
+        b = ablit.refusal_basis(fake, 0, rk, "thinking", projected=True)
+        assert b.shape == (rk, dim)
+        assert torch.allclose(b @ b.T, torch.eye(rk), atol=1e-4), f"projected basis rank {rk} not orthonormal"
+        assert torch.allclose(b @ u, torch.zeros(rk), atol=1e-4), f"projected basis rank {rk} keeps harmless mean"
+        w_abl = ablit.norm_preserving_abliterate(w, b, alpha=1.5)
+        assert torch.isfinite(w_abl).all()
+        assert torch.allclose(w.float().norm(dim=0), w_abl.norm(dim=0), atol=1e-5)
+    raw = ablit.refusal_basis(fake, 0, 1, "nothink", projected=False)
+    assert torch.allclose(raw[0], unit.float(), atol=1e-6)
+
+    # 4. Short prompt (< compress_ratio) & normal prompt without checkpoint (ablit path)
     with torch.no_grad():
         for slen in (3, 12):
             s_ids = torch.randint(0, args.vocab_size, (1, slen), device=device)

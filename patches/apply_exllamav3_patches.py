@@ -2,8 +2,8 @@
 """Idempotent patches to upstream turboderp-org/exllamav3 (v1.7.4+) for DSQ Smart-YAQA + TensorFold.
 
 Applies 6 clean, surgical patches:
-  1. dsv4.py: add `qmap = f"{key}.idx_wk"` to `self.idx_wk` so TensorFold fa8853a0 gets EXL3 indexer.wk.
-  2. deepseek_v41.py: add `qmap = f"{key}.engram"` to PLELayer so TensorFold fa8853a0 gets EXL3 engram.wkv.
+  1. dsv4.py: add `qmap = f"{key}.idx_wk"` to `self.idx_wk` so TensorFold Zig gets EXL3 indexer.wk.
+  2. deepseek_v41.py: add `qmap = f"{key}.engram"` to PLELayer so TensorFold Zig gets EXL3 engram.wkv.
   3. quantize.py: when EXL3_FORCE_FP16_SCALES=1, ensure `--out_scales yaqa` never drops FP16 svh into packed signs.
   4. convert_model.py: per-linear `hout` detection so fast batched MoE grouping stays enabled for diag-only experts,
      plus layer-shared `layers.{L}.ffn.hout_w2.safetensors` loading for EXL3_SELECTIVE_W2_LAYERS,
@@ -28,7 +28,7 @@ def patch_file(path: Path, marker: str, old: str, new: str) -> None:
 
 
 def apply_all(exl3_dir: Path) -> None:
-    # 1. dsv4.py: quantize indexer.wk (required as EXL3 by TensorFold fa8853a0 names.zig)
+    # 1. dsv4.py: quantize indexer.wk (required as EXL3 by TensorFold Zig names.zig)
     patch_file(
         exl3_dir / "exllamav3" / "modules" / "dsv4.py",
         "DSQ_PATCH_IDX_WK",
@@ -36,7 +36,7 @@ def apply_all(exl3_dir: Path) -> None:
         'self.idx_wk = Linear(config, f"{key}.indexer.wk", head_dim, index_head_dim, qmap = f"{key}.idx_wk", out_dtype = torch.half)  # DSQ_PATCH_IDX_WK',
     )
 
-    # 2. deepseek_v41.py: quantize engram.wkv (required as EXL3 by TensorFold fa8853a0 names.zig)
+    # 2. deepseek_v41.py: quantize engram.wkv (required as EXL3 by TensorFold Zig names.zig)
     patch_file(
         exl3_dir / "exllamav3" / "architecture" / "deepseek_v41.py",
         "DSQ_PATCH_ENGRAM_WKV",

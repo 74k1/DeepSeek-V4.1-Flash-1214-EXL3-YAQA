@@ -160,4 +160,9 @@ if [ "${DSQ_STAGE}" = "all" ] || [ "${DSQ_STAGE}" = "stage2" ]; then
   bash /workspace/DSQ/scripts/stage2_convert.sh
 fi
 
+if [ "${DSQ_STAGE}" = "ablit" ]; then
+  update_status "ablit" "Running ablit v2 (forward-only wo_b Hin + refusal bases + overlay grid + upload)"
+  bash /workspace/DSQ/scripts/stage_ablit.sh
+fi
+
 echo "=== [DSQ] Complete (${DSQ_STAGE})! ==="
