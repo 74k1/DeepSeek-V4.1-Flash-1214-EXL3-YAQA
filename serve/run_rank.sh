@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Launch DeepSeek-V4.1-Flash-1214 (Smart-YAQA EXL3) via Docker on 2x DGX Sparks.
 #
-# Uses the unified vanilla ashhart/TensorFold @ 0d6f7697 + 11-patch engine
-# (serve/env.spark.example), including native CUDA vision (patch 09) and
-# concurrent streaming smoothness & stability fixes (patches 10-11). Supports
+# Uses the unified vanilla ashhart/TensorFold @ 0d6f7697 + 14-patch engine
+# (serve/env.spark.example), including native CUDA vision (patch 09),
+# concurrent streaming smoothness, RoCE TD+inline, short-idx skip, DSML & v1.4.7
+# backports (patches 10-14), and zero-rebuild memory reclaim defaults. Supports
 # concurrent Stock + -Ablit serving in one rank pair when ABLIT_MODEL_DIR is set.
 #
 # Usage:
@@ -75,7 +76,7 @@ done
 # Off-grid KV pool sizes under CUDA graphs can trigger MissingTritonVariant past 262,144 tokens.
 POOL_CHECK="${TF_DSV41_POOL_TOKENS:-${TF_DSV41_CONTEXT:-1048576}}"
 if [[ "${TF_DSV41_GRAPHS:-1}" == "1" ]] && (( POOL_CHECK % 4096 != 0 )); then
-  echo "ERROR: TF_DSV41_POOL_TOKENS (${POOL_CHECK}) must be a multiple of 4096 when TF_DSV41_GRAPHS=1 (e.g. 2097152)." >&2
+  echo "ERROR: TF_DSV41_POOL_TOKENS (${POOL_CHECK}) must be a multiple of 4096 when TF_DSV41_GRAPHS=1 (e.g. 4194304)." >&2
   exit 2
 fi
 
@@ -90,7 +91,7 @@ while IFS='=' read -r key value; do
     TF_DSV41_*|TF_TP_*|NCCL_*|TF_EXPERIMENTAL|TENSORFOLD_TOOL_GRAMMAR|TF_DRAIN_S|TF_SSE_KEEPALIVE_S|HF_HUB_OFFLINE)
       envs+=(-e "${key}=${value}")
       ;;
-    TF_CUDA_CARVEOUT*|TF_DRM_CARD|TF_SSE_PACE)
+    TF_CUDA_CARVEOUT*|TF_DRM_CARD|TF_SSE_PACE|MALLOC_ARENA_MAX|MALLOC_MMAP_THRESHOLD_|MALLOC_TRIM_THRESHOLD_)
       run_envs+=(-e "${key}=${value}")
       ;;
   esac
@@ -182,10 +183,10 @@ if [[ "${RANK}" == "0" ]]; then
     tensorfold-dsv41 serve /model
     --host "${HOST:-0.0.0.0}"
     --port "${PORT:-8888}"
-    --parallel "${TF_DSV41_SLOTS:-4}"
+    --parallel "${TF_DSV41_SLOTS:-8}"
     --context "${TF_DSV41_CONTEXT:-1048576}"
     --name "${MODEL_NAME:-DeepSeek-V4.1-Flash-1214}"
-    --max-tokens "${MAX_TOKENS:-32768}"
+    --max-tokens "${MAX_TOKENS:-262144}"
     --top-p "${TOP_P:-0.95}"
   )
   if [[ "${TF_DSV41_THINKING:-1}" == "0" ]]; then

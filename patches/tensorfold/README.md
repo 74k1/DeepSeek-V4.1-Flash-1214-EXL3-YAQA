@@ -1,6 +1,6 @@
 # TensorFold Patch Series (`ashhart/TensorFold @ 0d6f7697`)
 
-This directory contains the complete, self-contained 11-patch series (Apache-2.0;
+This directory contains the complete, self-contained 14-patch series (Apache-2.0;
 see [`../../LICENSE`](../../LICENSE) and [`../../NOTICE`](../../NOTICE)) applied
 directly to vanilla [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold)
 at commit `0d6f769775afd2e66896eb1081b59c7a1318155c`.
@@ -19,7 +19,10 @@ at commit `0d6f769775afd2e66896eb1081b59c7a1318155c`.
 | 08 | `08-models-reasoning-metadata.patch` | Exposes DeepSeek-V4.1's four distinct thinking modes (`["none", "low", "high", "max"]`, `default_effort: "high"`), zero self-hosted `pricing`, and capability-derived `supported_parameters` in `/v1/models` while keeping request-side alias compatibility (`minimal`/`medium`/`xhigh`). |
 | 09 | `09-cuda-vision-tower.patch` | Native CUDA BF16 vision tower, 3x3 aligner, cuBLASLt/cuBLAS wrapper, vision CUDA kernels, OpenAI/Anthropic server image wiring (`TF_DSV41_IMAGES=native`, `TF_DSV41_BIAS_VL=1`, `--vision`), and `block_prefill_emit.planRuns` multi-segment workspace fix (`w.mpos64` under `image_rows=-1`). Ported from **[Jay Leaton (`jayleaton/deepseek-v41-tensorfold-spark`)](https://github.com/jayleaton/deepseek-v41-tensorfold-spark)**. |
 | 10 | `10-concurrent-streaming-smoothness.patch` | Adaptive prefill chunking while decoders are active (`TF_DSV41_PREFILL_DECODE_ROWS=512`), decode-turn admission fairness, `TCP_NODELAY`, and bounded adaptive SSE pacer (`TF_SSE_PACE=1`, `<=35 ms` hold). Ported from **[MiaAI-Lab (`DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks` v1.4)](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)**. |
-| 11 | `11-stability-mhc-cache-roce-and-tools.patch` | CED prefill deferred mHC stream join (`moe.awaitCoefs`), bounded host program caches (`TF_DSV41_PROGRAMS_MAX=1024`), RoCE boot agreement verdict + bounded send-ring `reapWait` + supervisor failure propagation, Anthropic `thinking.type="enabled"` default budget, and withholding unparseable cut tool calls on `max_tokens`. Ported from **[MiaAI-Lab (`v1.4.1`)](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)** and upstream TensorFold contributors (`#9460`, `#8461`, `#8507`; `npushkarev`, `koniaik`, `laidick`). |
+| 11 | `11-stability-mhc-cache-roce-and-tools.patch` | CED prefill deferred mHC stream join (`moe.awaitCoefs`), bounded host program caches (`TF_DSV41_PROGRAMS_MAX=64`), RoCE boot agreement verdict + bounded send-ring `reapWait` + supervisor failure propagation, Anthropic `thinking.type="enabled"` default budget, and withholding unparseable cut tool calls on `max_tokens`. Ported from **[MiaAI-Lab (`v1.4.1`)](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)** and upstream TensorFold contributors (`#9460`, `#8461`, `#8507`; `npushkarev`, `koniaik`, `laidick`). |
+| 12 | `12-roce-td-inline-short-idx-l2pf-and-pdl-l2.patch` | RoCE Thread Domain (`ibv_alloc_td`) + extended verbs (`ibv_create_qp_ex`/`ibv_wr_*`) + 924B inline RC writes, short-context indexer skip (`dsv41_iota_vis`, `TF_DSV41_SHORT_IDX_SKIP=1`) + decode `.x` L2PF `skip_ix` (`TF_DSV41_L2PF_SKIP_IX=1`), CUDA index top-k `MAXEPT 31 -> 45` (`184,320` keys), and PDL-safe coherent `ld_evict_last32` activation loads. Ported from **[MiaAI-Lab (`v1.4.5–v1.5.0`)](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)** and `pico-dgx-ds4`. |
+| 13 | `13-dsml-tools-caching-engram-and-streaming.patch` | Concurrent `shared_reprobe` fix (`#163`), Engram resume & 30s bounded `io_uring` `flushSq()` deadline, SSE pacer & `deliverReady`-before-finals flush, `prediction` capability export, idle LRU recency fix, `tool_choice: "none"` KV prefix cache preservation, and DSML malformed/unspaced/nested/cut-opener parser hardening. Ported from **[MiaAI-Lab (`v1.4.3–v1.5.1`)](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)**, `pico-dgx-ds4`, and `@lxman`. |
+| 14 | `14-v147-fadv-dontneed-and-json-copy-linenum.patch` | Upstream **[TensorFold `v1.4.7`](https://github.com/ashhart/TensorFold/releases/tag/v1.4.7)** backports: Linux `POSIX_FADV_DONTNEED` shard page-cache eviction (`a666566b`) and JSON shadow copy-drafter numbered-line prefix stripping (`d974d36f`, `@npushkarev`). |
 
 ## How Concurrent Stock + `-Ablit` Works (`02-concurrent-variants.patch`)
 
@@ -51,7 +54,7 @@ git clone https://github.com/ashhart/TensorFold.git tensorfold-src
 cd tensorfold-src
 git checkout 0d6f769775afd2e66896eb1081b59c7a1318155c
 
-# 2. Apply the 11-patch series in order
+# 2. Apply the 14-patch series in order
 for p in /path/to/repo/patches/tensorfold/[0-9][0-9]-*.patch; do
   patch -p1 --batch --forward < "$p"
 done
@@ -64,7 +67,7 @@ NVCC=/usr/local/cuda/bin/nvcc
   -gencode=arch=compute_90,code=compute_90 \
   -o tp_mailbox.fatbin zig/src/fabric/tp/mailbox.cu
 
-# 4. Run host unit tests (including io_uring CQ-overflow and /v1/models tests)
+# 4. Run host unit tests (including io_uring, RoCE, DSML tool parsing, and /v1/models tests)
 zig build -j10 \
   test-dsv41-env-host \
   test-dsv41-serve-host \
@@ -73,7 +76,9 @@ zig build -j10 \
   test-dsv41-shared \
   test-dsv41-draft \
   test-dsv41-assets-host \
-  test-dsv41-token-map
+  test-dsv41-token-map \
+  test-roce-multi-host \
+  test-tool-parse-host
 
 # 5. Build native sm_121 server, TP follower, AOT planner, token-map, and Engram packer
 zig build dsv41-serve dsv41-assets dsv41-engram-pack \
@@ -104,5 +109,5 @@ Installed artifacts under `./out/`:
 From the repository root on a DGX Spark (ARM64):
 
 ```sh
-docker build -f serve/Dockerfile -t deepseek-1214-tensorfold:0d6f7697-p11 .
+docker build -f serve/Dockerfile -t deepseek-1214-tensorfold:0d6f7697-p14 .
 ```

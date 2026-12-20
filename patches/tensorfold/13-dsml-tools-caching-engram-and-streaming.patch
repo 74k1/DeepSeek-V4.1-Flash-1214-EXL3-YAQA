@@ -1,0 +1,2169 @@
+Subject: [PATCH 13] DSML tool-call hardening, tool_choice=none KV cache preservation, Engram io_uring deadline, and concurrent decode fixes
+
+License: Apache-2.0 (see LICENSE and NOTICE).
+Ports verified bug fixes, tool-calling parser hardening, prefix-cache
+preservation, and concurrent decode fixes onto vanilla ashhart/TensorFold @
+0d6f7697 (after patches 01..12):
+
+  - Shared re-probe fix (0075): skip shared_reprobe.apply() when a family trim
+    policy owns rows (if (e.trim != null) return;), preventing
+    Error: SharedFeedbackLost after 385 concurrent rounds.
+  - Engram resume & io_uring deadline hardening (0094 + 0113): open Engram via
+    engramSource() before null-check on resumed N-1 sessions, and bound
+    engram_io.zig::flushSq() to a 30s monotonic deadline with non-blocking reap
+    backoff and EBUSY/EAGAIN handling across submitBatch/drain/wait.
+  - Streaming smoothness & SSE pacer polish (0097 + 0117): preserve queued SSE
+    bursts and tool-call boundaries in chat_generation.zig, and deliver active
+    decode tokens (deliverReady) before blocking on joiners' runFinals() in
+    lane_rounds.zig.
+  - Prompt cache & capability fixes (0098 + 0105 + 0114): publish prediction
+    capability in engine_capabilities.zig, preserve idle chat LRU eviction order
+    with shared prefixes in sessions/store.zig, and keep offered tools in the
+    rendered prompt on tool_choice="none" across OpenAI, /tokenize, and Anthropic
+    while keeping reply-time tool calls forbidden.
+  - DSML tool-call parser hardening (0100 + 0108 + 0116): recover DSML params
+    omitting string="true|false", support unspaced <｜DSML｜parameter> and
+    balanced nested DSML blocks inside tool args, withhold bare DSML openers cut
+    at finish_reason=length, and match pyLstrip Unicode whitespace parity.
+
+Upstream & community credits: MiaAI-Lab (DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+v1.4.3-v1.5.1), pico-dgx-ds4, @lxman, and Ash Hart (ashhart/TensorFold).
+
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index a1b2c3d4..e5f60718 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -174,6 +174,8 @@ pub const Info = struct {
+     repetition_penalty: bool = false, // Requests' Hugging Face repetition factor changes target draws.
+     /// Requests may ask for ``prompt_logprobs`` (a prompt pass from 0 that reads every row).
+     prompt_logprobs: bool = false,
++    /// Engine supports OpenAI ``prediction`` speculative copy-drafting.
++    prediction: bool = false,
+     /// Prompt rows a prefill chunk at most, for the server's chunk starts (0: the engine cuts prompts itself).
+     prefill_step: u32 = 0,
+     /// The minimum distance between template message cuts; exact-start families may keep adjacent turns.
+diff --git a/zig/src/core/engine_capabilities.zig b/zig/src/core/engine_capabilities.zig
+index 7f9334e7..f850e765 100644
+--- a/zig/src/core/engine_capabilities.zig
++++ b/zig/src/core/engine_capabilities.zig
+@@ -15,6 +15,7 @@ pub const Capability = enum {
+     penalties,
+     repetition_penalty,
+     prompt_logprobs,
++    prediction,
+     prompt_cache,
+     prefill_anchor,
+     cache_salt,
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index bec2f9d2..8a4c2d10 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -228,6 +228,7 @@ pub const Served = struct {
+             pl.* = lookup.Planner.init(ls, &s.x.policy.depth.costs, m.pass != null);
+             s.lookup = pl;
+             s.host.proposers = .{ .ctx = pl, .make = makeLookup, .make_with_drafts = makeLookupWithDrafts, .free = freeLookup };
++            s.host.info_.prediction = try @import("sys").environment.read(bool, "TF_DSV41_PREDICTION", false);
+             std.log.info("dsv41 lookup: Python's priced plan (min match {d}, up to {d} rows{s}{s})", .{ ls.min_match, ls.max_rows, if (ls.copy_drafter) ", copy drafter" else "", if (ls.lookup) "" else ", lookup off" });
+         }
+         try s.host.start();
+diff --git a/zig/src/core/lane_review_test.zig b/zig/src/core/lane_review_test.zig
+index 7e968512..3759d7a1 100644
+--- a/zig/src/core/lane_review_test.zig
++++ b/zig/src/core/lane_review_test.zig
+@@ -240,3 +240,207 @@ test "failed repeated pieces drop their job once and skip its remaining batches"
+     try std.testing.expectEqual(@as(usize, 12), b3.tokens);
+     try std.testing.expectEqual(@as(usize, 3), target.runs);
+ }
++
++
++const EarlyDeliverTag = enum { deliver_a, done_a, finish_call, deliver_b, done_b };
++
++const EarlyDeliverHarness = struct {
++    const Trace = struct {
++        gpa: std.mem.Allocator,
++        items: std.ArrayList(EarlyDeliverTag) = .empty,
++        fn push(self: *@This(), tag: EarlyDeliverTag) void {
++            self.items.append(self.gpa, tag) catch unreachable;
++        }
++    };
++    const Wrap = struct {
++        inner: lanes.backend.Backend,
++        trace: *Trace,
++        fn backend(w: *@This()) lanes.backend.Backend {
++            var b = w.inner;
++            b.ptr = w;
++            b.vtable = &vtable;
++            return b;
++        }
++        const vtable: lanes.backend.Backend.VTable = .{
++            .prefill = prefill,
++            .first = first,
++            .queue = queue,
++            .read = read,
++            .verify = verify,
++            .keep = keep,
++            .draft = draft,
++            .release = release,
++            .begin = begin,
++            .piece = piece,
++            .finish = finish,
++            .join = join,
++            .pieces = pieces,
++        };
++        fn self_(ptr: *anyopaque) *@This() { return @ptrCast(@alignCast(ptr)); }
++        fn prefill(p_: *anyopaque, s: *lanes.Stream) anyerror!void { const w = self_(p_); return w.inner.vtable.prefill(w.inner.ptr, s); }
++        fn first(p_: *anyopaque, s: *lanes.Stream, pos: u64) anyerror!u64 { const w = self_(p_); return w.inner.vtable.first(w.inner.ptr, s, pos); }
++        fn queue(p_: *anyopaque, s: *lanes.Stream, f: lanes.backend.Feed, pos: u64) anyerror!u64 { const w = self_(p_); return w.inner.vtable.queue(w.inner.ptr, s, f, pos); }
++        fn read(p_: *anyopaque, h_: u64) anyerror!u32 { const w = self_(p_); return w.inner.vtable.read(w.inner.ptr, h_); }
++        fn verify(p_: *anyopaque, ws: []const lanes.backend.Window, out: []lanes.backend.Verified) anyerror!void { const w = self_(p_); return w.inner.vtable.verify(w.inner.ptr, ws, out); }
++        fn keep(p_: *anyopaque, ws: []const lanes.backend.Window, ps: []const []const u32) anyerror!void { const w = self_(p_); return w.inner.vtable.keep(w.inner.ptr, ws, ps); }
++        fn draft(p_: *anyopaque, rs: []const lanes.backend.DraftRequest) anyerror!void { const w = self_(p_); return w.inner.vtable.draft(w.inner.ptr, rs); }
++        fn release(p_: *anyopaque, s: *lanes.Stream) void { const w = self_(p_); w.inner.vtable.release(w.inner.ptr, s); }
++        fn begin(p_: *anyopaque, s: *lanes.Stream) anyerror!lanes.backend.Backend.Begun { const w = self_(p_); return w.inner.vtable.begin.?(w.inner.ptr, s); }
++        fn piece(p_: *anyopaque, s: *lanes.Stream, a: u64, b: u64, sv: bool) anyerror!void { const w = self_(p_); return w.inner.vtable.piece.?(w.inner.ptr, s, a, b, sv); }
++        fn join(p_: *anyopaque, s: *lanes.Stream) anyerror!bool { const w = self_(p_); return w.inner.vtable.join.?(w.inner.ptr, s); }
++        fn pieces(p_: *anyopaque, list: []const lanes.backend.Backend.Piece) anyerror!void { const w = self_(p_); return w.inner.vtable.pieces.?(w.inner.ptr, list); }
++        fn finish(p_: *anyopaque, s: *lanes.Stream) anyerror!void {
++            const w = self_(p_);
++            w.trace.push(.finish_call);
++            return w.inner.vtable.finish.?(w.inner.ptr, s);
++        }
++    };
++    const Plan = struct {
++        const Seq = struct { key: usize, n: u64, done: bool = false };
++        gpa: std.mem.Allocator,
++        seqs: std.ArrayList(Seq) = .empty,
++        left_count: usize = 0,
++        fn self_(ctx: *anyopaque) *@This() { return @ptrCast(@alignCast(ctx)); }
++        fn beginAdmit(_: *anyopaque) void {}
++        fn admit(ctx: *anyopaque, ask: api.Rounds.Ask, _: *[]const u8) api.Rounds.Verdict {
++            const pl = self_(ctx);
++            pl.seqs.append(pl.gpa, .{ .key = ask.key, .n = ask.prompt.len }) catch return .refuse;
++            return .admit;
++        }
++        fn admitted(_: *anyopaque) anyerror!void {}
++        fn arm(_: *anyopaque, _: usize) void {}
++        fn began(_: *anyopaque, _: usize, _: bool) void {}
++        fn plan(ctx: *anyopaque, pieces_: *std.ArrayList(api.Rounds.Piece), finals: *std.ArrayList(usize)) anyerror!void {
++            pieces_.clearRetainingCapacity();
++            finals.clearRetainingCapacity();
++            for (self_(ctx).seqs.items) |*x| if (!x.done) {
++                try pieces_.append(std.heap.page_allocator, .{ .key = x.key, .start = 0, .end = x.n - 1, .save = false });
++                try finals.append(std.heap.page_allocator, x.key);
++                x.done = true;
++            };
++        }
++        fn left(ctx: *anyopaque, key: usize) void {
++            const pl = self_(ctx);
++            pl.left_count += 1;
++            for (pl.seqs.items, 0..) |x, i| if (x.key == key) {
++                _ = pl.seqs.orderedRemove(i);
++                return;
++            };
++        }
++        fn after(_: *anyopaque, _: f64, _: f64) void {}
++        fn rounds(pl: *@This()) api.Rounds {
++            return .{ .ctx = pl, .vtable = &.{ .begin_admit = beginAdmit, .admit = admit, .admitted = admitted, .arm = arm, .began = began, .plan = plan, .left = left, .after = after } };
++        }
++    };
++    const Sink = struct {
++        trace: *Trace,
++        tok_tag: EarlyDeliverTag,
++        done_tag: EarlyDeliverTag,
++        tokens: usize = 0,
++        done: ?Reason = null,
++        fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
++            const s: *@This() = @ptrCast(@alignCast(ctx));
++            switch (e.*) {
++                .tokens => |t| {
++                    s.tokens += t.len;
++                    s.trace.push(s.tok_tag);
++                },
++                .finished => |f| {
++                    s.done = f.reason;
++                    s.trace.push(s.done_tag);
++                },
++                else => {},
++            }
++        }
++    };
++};
++
++test "round delivers active decode tokens before running non-join finals" {
++    const gpa = std.testing.allocator;
++    var costs: [16]lanes.config.Cost = undefined;
++    for (&costs, 1..) |*c, w| c.* = .{ .width = @intCast(w), .ms = 5.0 + 0.8 * @as(f64, @floatFromInt(w)) };
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 16, .gpu_tokens = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 4, .window_costs = &costs, .mtp_step_ms = 0.5, .hidden_rows = true, .batch_rows = 32, .max_streams = 8, .draft_streams = true, .join_tail = false }, 16, 15);
++    defer cfg.deinit(gpa);
++    var target: lanes.fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var trace: EarlyDeliverHarness.Trace = .{ .gpa = gpa };
++    defer trace.items.deinit(gpa);
++    var wrap: EarlyDeliverHarness.Wrap = .{ .inner = target.runBackend(), .trace = &trace };
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, wrap.backend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(std.heap.page_allocator, std.testing.io, &core, .{ .lanes = 4 });
++    var pl: EarlyDeliverHarness.Plan = .{ .gpa = gpa };
++    defer pl.seqs.deinit(gpa);
++    host.rounds = pl.rounds();
++    defer api.Rounds.Test.close(&host);
++
++    const p_a = [_]u32{ 1, 2, 3, 4 };
++    const p_b = [_]u32{ 5, 6, 7, 8 };
++    var sa: EarlyDeliverHarness.Sink = .{ .trace = &trace, .tok_tag = .deliver_a, .done_tag = .done_a };
++    var sb: EarlyDeliverHarness.Sink = .{ .trace = &trace, .tok_tag = .deliver_b, .done_tag = .done_b };
++    const ra: Request = .{ .prompt = &p_a, .max_tokens = 20 };
++    const rb: Request = .{ .prompt = &p_b, .max_tokens = 4 };
++    const e = host.engine();
++
++    try e.submit(1, &ra, .{ .ctx = &sa, .event = EarlyDeliverHarness.Sink.event });
++    try std.testing.expect(api.Rounds.Test.step(&host));
++    try std.testing.expectEqual(@as(usize, 1), sa.tokens);
++
++    trace.items.clearRetainingCapacity();
++    try e.submit(2, &rb, .{ .ctx = &sb, .event = EarlyDeliverHarness.Sink.event });
++    try std.testing.expect(api.Rounds.Test.step(&host));
++    try std.testing.expectEqualSlices(EarlyDeliverTag, &.{ .deliver_a, .finish_call, .deliver_b }, trace.items.items);
++    try std.testing.expectEqual(@as(usize, 1), sb.tokens);
++
++    while (sa.done == null or sb.done == null) try std.testing.expect(api.Rounds.Test.step(&host));
++    try std.testing.expectEqual(Reason.length, sa.done.?);
++    try std.testing.expectEqual(Reason.length, sb.done.?);
++    try std.testing.expectEqual(@as(usize, 20), sa.tokens);
++    try std.testing.expectEqual(@as(usize, 4), sb.tokens);
++    try std.testing.expectEqual(@as(usize, 2), pl.left_count);
++}
++
++test "finishing decode stream delivers and leaves before non-join final without disturbing finals" {
++    const gpa = std.testing.allocator;
++    var costs: [16]lanes.config.Cost = undefined;
++    for (&costs, 1..) |*c, w| c.* = .{ .width = @intCast(w), .ms = 5.0 + 0.8 * @as(f64, @floatFromInt(w)) };
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 16, .gpu_tokens = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 4, .window_costs = &costs, .mtp_step_ms = 0.5, .hidden_rows = true, .batch_rows = 32, .max_streams = 8, .draft_streams = true, .join_tail = false }, 16, 15);
++    defer cfg.deinit(gpa);
++    var target: lanes.fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var trace: EarlyDeliverHarness.Trace = .{ .gpa = gpa };
++    defer trace.items.deinit(gpa);
++    var wrap: EarlyDeliverHarness.Wrap = .{ .inner = target.runBackend(), .trace = &trace };
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, wrap.backend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(std.heap.page_allocator, std.testing.io, &core, .{ .lanes = 4 });
++    var pl: EarlyDeliverHarness.Plan = .{ .gpa = gpa };
++    defer pl.seqs.deinit(gpa);
++    host.rounds = pl.rounds();
++    defer api.Rounds.Test.close(&host);
++
++    const p_a = [_]u32{ 1, 2, 3, 4 };
++    const p_b = [_]u32{ 5, 6, 7, 8 };
++    var sa: EarlyDeliverHarness.Sink = .{ .trace = &trace, .tok_tag = .deliver_a, .done_tag = .done_a };
++    var sb: EarlyDeliverHarness.Sink = .{ .trace = &trace, .tok_tag = .deliver_b, .done_tag = .done_b };
++    const ra: Request = .{ .prompt = &p_a, .max_tokens = 2 };
++    const rb: Request = .{ .prompt = &p_b, .max_tokens = 1 };
++    const e = host.engine();
++
++    try e.submit(1, &ra, .{ .ctx = &sa, .event = EarlyDeliverHarness.Sink.event });
++    try std.testing.expect(api.Rounds.Test.step(&host));
++    try std.testing.expectEqual(@as(usize, 1), sa.tokens);
++    try std.testing.expectEqual(@as(?Reason, null), sa.done);
++
++    trace.items.clearRetainingCapacity();
++    try e.submit(2, &rb, .{ .ctx = &sb, .event = EarlyDeliverHarness.Sink.event });
++    try std.testing.expect(api.Rounds.Test.step(&host));
++    try std.testing.expectEqualSlices(EarlyDeliverTag, &.{ .deliver_a, .done_a, .finish_call, .deliver_b, .done_b }, trace.items.items);
++    try std.testing.expectEqual(Reason.length, sa.done.?);
++    try std.testing.expectEqual(Reason.length, sb.done.?);
++    try std.testing.expectEqual(@as(usize, 2), sa.tokens);
++    try std.testing.expectEqual(@as(usize, 1), sb.tokens);
++    try std.testing.expectEqual(@as(usize, 2), pl.left_count);
++}
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index b8d374a0..babe25e9 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -183,6 +183,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         did = true;
+         runFinals(h);
+     }
++    var stepped = false;
+     if (h.core.activeCount() > 0) {
+         did = true;
+         const lt = @import("lane_trace.zig");
+@@ -193,20 +194,30 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+             return true;
+         };
+         if (h.trace) |t| t.end(&traced);
++        stepped = true;
+     }
+     if (!join and h.finals.items.len > 0) {
+         did = true;
++        // Flush already-decoding streams' newly sampled tokens before blocking on joiners'
++        // non-join final passes; skip keys still in `h.finals` so their jobs stay live.
++        if (stepped) deliverReady(h, h.finals.items);
+         runFinals(h);
+     }
+     const t2 = std.Io.Clock.awake.now(h.io).toNanoseconds();
++    deliverReady(h, &.{});
++    rd.vtable.after(rd.ctx, seconds(t1 - t0), seconds(t2 - t1));
++    return did;
++}
++
++/// Flushes newly emitted tokens (and finished streams) to their sinks; skips any job in `skip` so
++/// pointers held in `h.finals` stay live until `runFinals` consumes them.
++fn deliverReady(h: *LaneHost, skip: []const usize) void {
+     var i: usize = 0;
+     while (i < h.admitted.items.len) {
+         const job = h.admitted.items[i];
+-        if (job.started and h.deliver(job)) continue; // it left the list: the next job slid into slot i
++        if (job.started and std.mem.indexOfScalar(usize, skip, @intFromPtr(job)) == null and h.deliver(job)) continue; // it left the list: the next job slid into slot i
+         i += 1;
+     }
+-    rd.vtable.after(rd.ctx, seconds(t1 - t0), seconds(t2 - t1));
+-    return did;
+ }
+ 
+ /// A job whose piece failed: dropped and taken out of this round's finals (`drop` frees the job).
+diff --git a/zig/src/core/lanes/shared_reprobe.zig b/zig/src/core/lanes/shared_reprobe.zig
+index 20509a91..ac9e02e5 100644
+--- a/zig/src/core/lanes/shared_reprobe.zig
++++ b/zig/src/core/lanes/shared_reprobe.zig
+@@ -65,6 +65,9 @@ pub fn apply(e: *Engine, plans: []const win.Plan, heads: []const usize, budgets:
+     if (plans.len < 2 or !e.cfg.shared_heads or (e.cfg.plain_streams > 0 and plans.len >= e.cfg.plain_streams)) return;
+     // granted depths price their own zero-grant probe (depth.zig grantDepth, hold_price.zig payHolds)
+     if (e.cfg.granted_depth) return;
++    // a family's own row trim policy bypasses win.allocate's shared_reprobe.keep() (windows.zig:289),
++    // so leaving apply() active strands t.rows != null (inflight = true) until SharedFeedbackLost (#163)
++    if (e.trim != null) return;
+     // a paired plain price re-trials drafting once its drafted point goes stale (shared_price.zig)
+     if (e.rule.sharedPriceAt(plans.len, ctx.ofPlans(plans), win.anySampled(plans)) != null) return;
+     // one re-probe in flight: its rows wait for a verify; a stream that left drafting drops them
+diff --git a/zig/src/families/deepseek_v41/batch_engram.zig b/zig/src/families/deepseek_v41/batch_engram.zig
+index e185eaaa..d71c18bf 100644
+--- a/zig/src/families/deepseek_v41/batch_engram.zig
++++ b/zig/src/families/deepseek_v41/batch_engram.zig
+@@ -79,9 +79,10 @@ pub fn stageEngram(b: *Batch, mix: []const rowtab.Seg, ids: []const u32, R: u32)
+     f.gated = false;
+     const h = f.engram orelse return;
+     if (b.stages.items.len == 0) return;
+-    // the table opens on the forward's first Engram window (a prompt always comes first); never index rows instead
+-    if (@import("sys").environment.Process.get(.{}, "TF_DSV41_ENGRAM_DIR") != null and f.engram_rows == null) return error.EngramNotOpen;
++    // the table opens on the first Engram window: a prompt's, or this one when a saved chat resumed up to its last token
+     const src: ?eh.Source = try f.engramSource(h); // the gate's locked table while it lives
++    // never index rows instead of a table that did not open
++    if (@import("sys").environment.Process.get(.{}, "TF_DSV41_ENGRAM_DIR") != null and f.engram_rows == null) return error.EngramNotOpen;
+     const n = rowtab.totalRows(mix);
+     const dim: usize = f.cfg.engram_head_dim;
+     // TF_DSV41_ENGRAM_GATE: the round to the gate's worker; the window's engram_rows steps launch the gate kernel
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index 28ae603d..9321c7af 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -515,18 +515,47 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+     return bi;
+ }
+ 
++const flush_timeout_ns: u64 = 30 * std.time.ns_per_s;
++
++fn sleepBackoffNs(ns: u64) void {
++    const ts: linux.timespec = .{ .sec = 0, .nsec = @intCast(ns) };
++    _ = linux.nanosleep(&ts, null);
++}
++
++fn flushSq(r: *Rows, g: *linux.IoUring) !void {
++    const t0 = nowNs();
++    var backoff_ns: u64 = 50 * std.time.ns_per_us;
++    while (g.sq_ready() > 0) {
++        const sub = g.submit() catch |err| switch (err) {
++            error.SystemResources, error.CompletionQueueOvercommitted => 0,
++            else => return err,
++        };
++        if (sub > 0) {
++            backoff_ns = 50 * std.time.ns_per_us;
++            continue;
++        }
++        try r.reap(0);
++        if (nowNs() - t0 >= flush_timeout_ns) {
++            return error.EngramReadFailed;
++        }
++        // Bounded non-blocking backoff guarantees the 30s deadline is enforceable even on a stalled NVMe read.
++        sleepBackoffNs(backoff_ns);
++        backoff_ns = @min(backoff_ns * 2, 500 * std.time.ns_per_us);
++    }
++}
++
+ fn submitBatch(r: *Rows, bi: u32) !void {
+     const bp = &r.batches.items[bi];
+     const t = &r.tables[bp.table];
+     if (r.ring) |*g| {
+         for (bp.ext, 0..) |e, k| {
+             if (r.ring_in_flight == g.cq.cqes.len) {
+-                _ = try g.submit();
++                try flushSq(r, g);
+                 try r.reap(1);
+             }
+             const sqe = g.read(@as(u64, bi) << 32 | k, t.fd, .{ .buffer = bp.buf[e.at..][0..@intCast(e.len)] }, e.off) catch blk: {
+                 // a full submission queue: submit what is queued, take finished reads, then the slot is free
+-                _ = try g.submit();
++                try flushSq(r, g);
+                 try r.reap(0);
+                 break :blk try g.read(@as(u64, bi) << 32 | k, t.fd, .{ .buffer = bp.buf[e.at..][0..@intCast(e.len)] }, e.off);
+             };
+@@ -534,7 +563,7 @@ fn submitBatch(r: *Rows, bi: u32) !void {
+             bp.left += 1;
+             r.ring_in_flight += 1;
+         }
+-        _ = try g.submit();
++        try flushSq(r, g);
+     } else if (r.aio != null) {
+         try r.aioSubmit(bi, t);
+     } else {
+@@ -677,7 +706,7 @@ pub fn drain(r: *Rows, bi: u32) !void {
+     }
+     if (r.ring) |*g| {
+         // Include SQEs not accepted by a failed/partial submit in the completion barrier.
+-        while (g.sq_ready() > 0) _ = try g.submit();
++        try flushSq(r, g);
+     }
+     while (r.batches.items[bi].left > 0) try r.reap(@min(r.batches.items[bi].left, r.reapCap()));
+ }
+@@ -707,6 +736,9 @@ pub fn wait(r: *Rows, bi: u32) !void {
+         if (r.batches.items[bi].failed) return error.EngramReadFailed;
+         return;
+     }
++    if (r.ring) |*g| {
++        if (g.sq_ready() > 0) try flushSq(r, g);
++    }
+     while (r.batches.items[bi].left > 0) try r.reap(@min(r.batches.items[bi].left, r.reapCap()));
+     if (r.batches.items[bi].failed) return error.EngramReadFailed;
+ }
+diff --git a/zig/src/server/anthropic.zig b/zig/src/server/anthropic.zig
+index 59898ac1..53b71a03 100644
+--- a/zig/src/server/anthropic.zig
++++ b/zig/src/server/anthropic.zig
+@@ -57,7 +57,7 @@ fn countTokens(srv: *Server, cx: *Cx, chat: Value, client_thinking: bool) errors
+     const rendered = try openai.copiedFields(cx, chat);
+     if (chat.get("chat_template_kwargs")) |k| if (k.get("hidden_tools")) |h| if (h == .array) try rendered.put(cx.a, "hidden_tools", h);
+     cx.template_fields = .{ .object = rendered };
+-    const tools = try tool_specs.active(cx, chat.get("tools"), chat.get("tool_choice"));
++    const tools = try tool_specs.rendered(cx, chat.get("tools"), chat.get("tool_choice"));
+     const normalized = try messages_mod.normalizeWith(cx, chat.get("messages"), "system", srv.needs_user_after_tool, srv.media());
+     const msgs = try @import("deferred_tools.zig").resolve(cx, normalized, chat.get("tools"), srv.text.deferred_native);
+     const explicit_off = client_thinking and !(thinking.enable orelse true);
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 67bbdf7e..4dd28079 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -37,7 +37,10 @@ pub const Input = struct {
+     /// The server's own request (a compaction summary, a lesson's wordings): it never takes --instruct-sampling's set.
+     own: bool = false,
+     messages: Value = .{ .array = &.{} },
++    /// Tools allowed to be called in the reply (empty when tool_choice is "none").
+     tools: []const Value = &.{},
++    /// Tools rendered into the prompt; when null, falls back to ``tools`` (set on ``tool_choice: "none"`` to preserve prefix cache).
++    prompt_tools: ?[]const Value = null,
+     prompt: ?Prompt = null,
+     workspace: ?workspace.Request = null,
+     max_tokens: ?i64 = null,
+@@ -85,6 +88,10 @@ pub const Input = struct {
+     /// Weight variant selected for this request (0: base/stock, 1: alternate overlay such as abliterated).
+     variant: u1 = 0,
+ 
++    pub fn renderedTools(self: *const Input) []const Value {
++        return self.prompt_tools orelse self.tools;
++    }
++
+     /// The prompt rows the engine computes: ``prompt_logprobs``' alternatives, or echo's ``logprobs`` when more.
+     pub fn promptRows(input: Input) ?u8 {
+         const echoed: ?u8 = if (input.echo) input.logprobs else null;
+@@ -365,7 +372,8 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+         if (!srv.config.clamp_max_tokens and input.max_tokens != null and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
+         limit = if (input.fill_room) room else @min(limit, room);
+     }
+-    const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, cx, input.messages, input.tools, rendered.ids, thinking, effort);
++    const prompt_tools = input.renderedTools();
++    const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, cx, input.messages, prompt_tools, rendered.ids, thinking, effort);
+     var shared: std.ArrayList(u32) = .empty;
+     if (system_len > 0) for ([_]i64{ @as(i64, @intCast(system_len)) - 2048, @as(i64, @intCast(system_len)) - 512, @intCast(system_len) }) |cut| {
+         if (cut >= 512) try shared.append(a, @intCast(cut));
+@@ -400,7 +408,7 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+         .chunks = try srv.chunks.request(a, rendered.ids, system_len),
+         // from the tokens alone, for every request: cached states are keyed by tokens
+         .decode_spans = try prompt_mod.replySpans(srv, cx, rendered.ids),
+-        .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
++        .tools_json = if (prompt_tools.len > 0) try json.stringify(a, .{ .array = @constCast(prompt_tools) }, .{ .ascii = false }) else "",
+         .decide = if (input.prompt == null and !background) prompt_mod.decideOf(srv, rendered.ids) else null,
+         .images = rendered.images,
+         .audios = rendered.audios,
+diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
+index 74d69d55..a7cbce35 100644
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -311,6 +311,7 @@ pub const Generation = struct {
+             else => @TypeOf(gone),
+         };
+         const m = g.box;
++        const pcfg = paceCfg();
+         while (true) {
+             m.mutex.lockUncancelable(m.io);
+             var chunk: ?[]u32 = null;
+@@ -333,6 +334,8 @@ pub const Generation = struct {
+             } else {
+                 m.cond.waitTimeout(m.io, &m.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {};
+             }
++            // Once more tokens or the finish are queued we would never wait. Keep the original delta.
++            const draining = m.finished or g.chunk_index < m.chunks.items.len;
+             const progress = if (g.return_progress) m.progress else null; // read with the chunk: it precedes its tokens
+             m.mutex.unlock(m.io);
+             if (progress) |p| if (p.done > g.progress_done) try g.showProgress(p);
+@@ -372,9 +375,11 @@ pub const Generation = struct {
+             const tokens = chunk orelse continue;
+             if (g.reason == null) {
+                 const now_p = nowNs(g.srv.io);
+-                const pcfg = paceCfg();
+-                const can_pace = pcfg.enabled and tokens.len > 1 and g.sink != null and g.sink.?.tokens == null and
+-                    g.liveRows() == null and g.srv.text.vtable.format != .kimi and !@import("chat_inkling2.zig").enabled(g.srv);
++                // Keep engine boundaries for tool parsers and non-native templates.
++                const can_pace = pcfg.enabled and !draining and tokens.len > 1 and
++                    g.srv.text.native_deepseek and g.tools.len == 0 and
++                    g.sink != null and g.sink.?.tokens == null and g.liveRows() == null and
++                    g.srv.text.vtable.format != .kimi and !@import("chat_inkling2.zig").enabled(g.srv);
+                 if (g.pace_last_ns) |prev| {
+                     const step_ms = std.math.clamp(@as(f64, @floatFromInt(@max(0, now_p - prev))) / 1e6, 5.0, 200.0);
+                     const per_tok = step_ms / @as(f64, @floatFromInt(tokens.len));
+@@ -472,6 +477,14 @@ pub const Generation = struct {
+             reasoning = h.reasoning;
+         }
+         if (native == null) content = try tool_lfm2.dsml(a, try tool_ernie.dsmlFor(g.srv, a, content, g.tools, true), g.tools, true);
++        // A length stop can land just after the DSML opener, before a
++        // single invoke exists. Do not flush that marker as assistant text.
++        if (native == null and g.tools.len != 0 and std.mem.eql(u8, reason, "length")) {
++            const trimmed = reply_text.pyStrip(content);
++            if (@import("tool_dsml.zig").openedBy(trimmed)) |sp| {
++                if (trimmed.len == sp.open.len) content = "";
++            }
++        }
+         // Recovery only when reasoning was asked: no tools, no grammar; the unclosed-think EOS text becomes content.
+         const recovered = g.recover and g.thinking and reasons and reasoning != null and
+             reply_text.pyStrip(content).len == 0 and
+diff --git a/zig/src/server/deepseek_request.zig b/zig/src/server/deepseek_request.zig
+index 5f6ee4a0..3979e2a3 100644
+--- a/zig/src/server/deepseek_request.zig
++++ b/zig/src/server/deepseek_request.zig
+@@ -49,3 +49,8 @@ pub fn active(cx: *errors.Cx, value: ?json.Value, choice: ?json.Value) errors.Re
+     try tools(cx, value);
+     return @import("tool_specs.zig").active(cx, value, choice);
+ }
++
++pub fn rendered(cx: *errors.Cx, value: ?json.Value, choice: ?json.Value) errors.Refused![]json.Value {
++    try tools(cx, value);
++    return @import("tool_specs.zig").rendered(cx, value, choice);
++}
+diff --git a/zig/src/server/keepalive_test.zig b/zig/src/server/keepalive_test.zig
+index b8974a44..72f07b6e 100644
+--- a/zig/src/server/keepalive_test.zig
++++ b/zig/src/server/keepalive_test.zig
+@@ -47,6 +47,11 @@ test "a silent engine's stream gets keepalives before its first token (chat: SSE
+     var slow: d.Slow = .{ .gpa = gpa, .io = io };
+     var x: d.Served = .{};
+     const t = try d.start(gpa, io, &env, &slow, &tt, &x);
++    var joined = false;
++    defer if (!joined) {
++        posix.raise(.TERM) catch {};
++        t.join();
++    };
+     const port = d.listen_port.load(.acquire);
+ 
+     const chat = try d.request(a, io, port, "POST", "/v1/chat/completions", try d.chatBody(a, "@wait", true));
+@@ -75,6 +80,7 @@ test "a silent engine's stream gets keepalives before its first token (chat: SSE
+ 
+     try posix.raise(.TERM);
+     t.join();
++    joined = true;
+     try testing.expectEqual(@as(u8, 0), x.code);
+ }
+ 
+@@ -97,6 +103,11 @@ test "TF_SSE_KEEPALIVE_DELTA=1: a chat stream's keepalives are empty content del
+     var slow: d.Slow = .{ .gpa = gpa, .io = io };
+     var x: d.Served = .{};
+     const t = try d.start(gpa, io, &env, &slow, &tt, &x);
++    var joined = false;
++    defer if (!joined) {
++        posix.raise(.TERM) catch {};
++        t.join();
++    };
+     const port = d.listen_port.load(.acquire);
+ 
+     const chat = try d.request(a, io, port, "POST", "/v1/chat/completions", try d.chatBody(a, "@wait", true));
+@@ -114,5 +125,6 @@ test "TF_SSE_KEEPALIVE_DELTA=1: a chat stream's keepalives are empty content del
+ 
+     try posix.raise(.TERM);
+     t.join();
++    joined = true;
+     try testing.expectEqual(@as(u8, 0), x.code);
+ }
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index 33bcf39a..2089f5e6 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -157,7 +157,12 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+     if (is_chat) {
+         input.messages = try messages.normalizeWith(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.media());
+         input.prefill = try @import("prefill.zig").asked(cx, body, input.messages);
+-        input.tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").active(cx, body.get("tools"), body.get("tool_choice")) else try tool_specs.active(cx, body.get("tools"), body.get("tool_choice"));
++        const req_tools = body.get("tools");
++        const req_choice = body.get("tool_choice");
++        input.tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").active(cx, req_tools, req_choice) else try tool_specs.active(cx, req_tools, req_choice);
++        if (tool_specs.choiceDisables(req_choice)) {
++            input.prompt_tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").rendered(cx, req_tools, req_choice) else try tool_specs.rendered(cx, req_tools, req_choice);
++        }
+     } else if (body.get("messages")) |m| if (m == .array and m.array.len > 0) {
+         input.messages = try messages.normalizeWith(cx, m, "system", srv.needs_user_after_tool, srv.media());
+     };
+diff --git a/zig/src/server/prefill.zig b/zig/src/server/prefill.zig
+index 0b6ddb5c..e6815b90 100644
+--- a/zig/src/server/prefill.zig
++++ b/zig/src/server/prefill.zig
+@@ -80,13 +80,14 @@ fn cut(whole: model_text.Rendered, marked: []const u8, text: []const u8) ?usize
+ 
+ /// A continued request's prompt with its cache hints: the conversation before the continued message, and its rewind.
+ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort: ?[]const u8) errors.Refused!prompt.Rendered {
+-    const prompt_ids = try ids(srv, cx, input.messages, input.tools, thinking, effort);
+-    const history_len = before(srv, cx, input.messages, input.tools, thinking, effort, prompt_ids);
++    const prompt_tools = input.renderedTools();
++    const prompt_ids = try ids(srv, cx, input.messages, prompt_tools, thinking, effort);
++    const history_len = before(srv, cx, input.messages, prompt_tools, thinking, effort, prompt_ids);
+     const fetch = if (srv.config.vision_urls) images.Fetch.network(srv.io) else null;
+     if (try images.expandWithLimits(srv.info.vision, fetch, srv.text, cx, input.messages, prompt_ids, history_len, srv.imageLimitsFor(input.image_bytes, input.image_picture), srv.imageCache())) |x|
+         return .{ .ids = x.ids, .history_len = x.history_len, .images = x.images, .cache_key = x.cache_key, .frames = x.frames };
+     const count = input.messages.array.len;
+-    const rewind_len = if (srv.info.prompt_cache) prompt.rewindLen(srv, cx, input.messages, count, input.tools, prompt_ids, thinking, effort) else 0;
++    const rewind_len = if (srv.info.prompt_cache) prompt.rewindLen(srv, cx, input.messages, count, prompt_tools, prompt_ids, thinking, effort) else 0;
+     return .{ .ids = prompt_ids, .history_len = history_len, .rewind_len = rewind_len };
+ }
+ 
+diff --git a/zig/src/server/prompt.zig b/zig/src/server/prompt.zig
+index dd37a08a..5fbf60d5 100644
+--- a/zig/src/server/prompt.zig
++++ b/zig/src/server/prompt.zig
+@@ -276,8 +276,9 @@ fn memoKey(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort: ?[]
+     try k.flag('c', cx.clear_thinking);
+     try k.optional('E', cx.named_effort);
+     try k.value(input.messages);
+-    try k.int(input.tools.len);
+-    for (input.tools) |tool| try k.value(tool);
++    const prompt_tools = input.renderedTools();
++    try k.int(prompt_tools.len);
++    for (prompt_tools) |tool| try k.value(tool);
+     try k.value(input.fields);
+     return k.out.items;
+ }
+@@ -294,18 +295,19 @@ fn prepareFull(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
+     if (input.prefill) return @import("prefill.zig").prepare(srv, cx, input, thinking, effort);
+     var message_starts: []const u32 = &.{};
+     const marks = srv.info.prompt_cache or srv.chunks.step > 0; // read only by the prompt cache and prompt cuts
+-    const prompt = try renderStarts(srv, cx, input.messages, input.tools, thinking, effort, true, input.explicit_off, if (marks) &message_starts else null);
+-    const history = try renderIds(srv, cx, input.messages, input.tools, thinking, effort, false);
++    const prompt_tools = input.renderedTools();
++    const prompt = try renderStarts(srv, cx, input.messages, prompt_tools, thinking, effort, true, input.explicit_off, if (marks) &message_starts else null);
++    const history = try renderIds(srv, cx, input.messages, prompt_tools, thinking, effort, false);
+     var history_len: usize = 0;
+     if (history.len > 0 and history.len < prompt.len and std.mem.eql(u32, prompt[0..history.len], history)) history_len = history.len;
+     if (history_len == 0 and prompt.len > 1 and std.mem.eql(u32, history, prompt)) history_len = prompt.len - 1; // a template with no generation suffix
+-    if (history_len > 0) history_len = continuedLen(srv, cx, input.messages, input.tools, thinking, effort, history, history_len);
++    if (history_len > 0) history_len = continuedLen(srv, cx, input.messages, prompt_tools, thinking, effort, history, history_len);
+     // --vision: placeholders expanded to image tokens before the window, chunks and cache see it; no rewind kept
+     if (try images.expandWithLimits(srv.info.vision, if (srv.config.vision_urls) images.Fetch.network(srv.io) else null, srv.text, cx, input.messages, prompt, history_len, srv.imageLimitsFor(input.image_bytes, input.image_picture), srv.imageCache())) |x| return .{ .ids = x.ids, .history_len = x.history_len, .images = x.images, .cache_key = x.cache_key, .frames = x.frames };
+     // audio input: the rendered prompt with each clip's rows (audio.zig)
+     if (try audio.expand(srv.info.audio, cx, input.messages, prompt, history_len)) |x| return .{ .ids = x.ids, .history_len = x.history_len, .audios = x.audios, .cache_key = x.cache_key };
+     const count = if (input.messages == .array) input.messages.array.len else 0;
+-    const rewind_len = if (srv.info.prompt_cache) rewindLen(srv, cx, input.messages, count, input.tools, prompt, thinking, effort) else 0; // one more render
++    const rewind_len = if (srv.info.prompt_cache) rewindLen(srv, cx, input.messages, count, prompt_tools, prompt, thinking, effort) else 0; // one more render
+     return .{ .ids = prompt, .history_len = history_len, .rewind_len = rewind_len, .user_end = userEnd(input.messages, history_len), .message_starts = message_starts };
+ }
+ 
+diff --git a/zig/src/server/reply_text.zig b/zig/src/server/reply_text.zig
+index 2a18bbdf..b1d4e57f 100644
+--- a/zig/src/server/reply_text.zig
++++ b/zig/src/server/reply_text.zig
+@@ -44,7 +44,7 @@ pub fn openersOf(m: Markers) Openers {
+ /// Whether the text after an opener is a call's payload, may still become one, or is prose that names the opener.
+ pub fn payloadOf(rest: []const u8, o: Openers, which: usize, finished: bool) enum { call, wait, prose } {
+     if (o.leads[which].len == 0) return .call;
+-    const body = std.mem.trimStart(u8, rest, " \t\r\n");
++    const body = pyLstrip(rest);
+     for (o.leads[which]) |lead| if (std.mem.startsWith(u8, body, lead)) return .call;
+     if (!finished) for (o.leads[which]) |lead| if (std.mem.startsWith(u8, lead, body)) return .wait;
+     return .prose;
+@@ -280,14 +280,20 @@ pub fn hideInto(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finishe
+             },
+         }
+         try out.appendSlice(a, text[pos..start.?]);
+-        const end = findTag(text, after, o.calls[which][1]) orelse {
++        const end_pos = if (@import("tool_dsml.zig").openedBy(text[start.?..])) |sp|
++            @import("tool_dsml.zig").blockEnd(text, .{ .at = start.?, .spelling = sp })
++        else if (findTag(text, after, o.calls[which][1])) |e|
++            e + o.calls[which][1].len
++        else
++            null;
++        const next_pos = end_pos orelse {
+             // a finished reply's envelope that never closed is text, as tool_parse.parse keeps it in the content
+             if (finished) try out.appendSlice(a, text[start.?..]);
+             return out.items;
+         };
+         // Final parsing may retain this envelope, so later prose must not overtake it.
+         if (defer_closed) return out.items;
+-        pos = end + o.calls[which][1].len;
++        pos = next_pos;
+         search = pos;
+         code.jumpTo(pos);
+     }
+diff --git a/zig/src/server/stream_dsml_test.zig b/zig/src/server/stream_dsml_test.zig
+index 78e358cc..4d08a2d5 100644
+--- a/zig/src/server/stream_dsml_test.zig
++++ b/zig/src/server/stream_dsml_test.zig
+@@ -296,3 +296,281 @@ test "a DSML call max_tokens cuts gives the stream's reply whole, less the cut c
+         }
+     }
+ }
++
++test "DSML opener alone at max_tokens stays out of the whole and streamed answer" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    for ([_][]const u8{ "<｜DSML｜ calls>\n", "<｜DSML｜ calls>\u{00a0}", "<｜DSML｜ calls>\u{3000}", "<｜DSML｜ calls>\x0b", "<｜DSML｜tool_calls>", " \n<｜DSML｜function_calls>\t" }) |opener| {
++        const thought = "Plan.</think>";
++        const emitted = try std.mem.concat(a, u8, &.{ thought, opener, "<｜DSML｜ invoke name=\"get_weather\">" });
++        for ([_]bool{ false, true }) |thinking| for ([_]bool{ false, true }) |single| {
++            const tokens = try TestText.encode(undefined, a, if (thinking) emitted else emitted[thought.len..], false);
++            const limit = opener.len + if (thinking) @as(usize, thought.len) else 0;
++            const body = try std.fmt.allocPrint(a, "{s},\"max_tokens\":{d},\"parallel_tool_calls\":{},\"chat_template_kwargs\":{{\"enable_thinking\":{}}}", .{ weather_body, limit, !single, thinking });
++            for ([_]bool{ false, true }) |batched| {
++                var backend: CallEngine = .{ .tokens = tokens, .batched = batched };
++                const whole = try sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, ",\"stream\":false}" }), .{});
++                const streamed = try sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, ",\"stream\":true}" }), .{});
++                try std.testing.expectEqual(@as(?u16, 200), whole.status);
++                try std.testing.expect(streamed.opened and streamed.status == null);
++                for ([_]*const @TypeOf(whole){ &whole, &streamed }) |result| {
++                    try std.testing.expectEqual(.length, result.finish.?);
++                    try std.testing.expectEqual(@as(usize, 0), result.calls);
++                    try std.testing.expectEqualStrings("", result.content());
++                }
++            }
++        };
++    }
++}
++
++test "DSML opener in prose or without a length-limited tool request is still text" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const marker = "<｜DSML｜ calls>";
++    const plain = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]";
++    const Case = struct { text: []const u8, request: []const u8 = weather_body, cut: bool = true };
++    for ([_]Case{
++        .{ .text = marker, .request = plain },
++        .{ .text = marker, .request = weather_body ++ ",\"tool_choice\":\"none\"" },
++        .{ .text = marker, .cut = false },
++        .{ .text = "A literal token " ++ marker },
++        .{ .text = "`" ++ marker ++ "`" },
++        .{ .text = marker ++ " and its meaning" },
++    }) |item| {
++        const text = if (item.cut) try std.mem.concat(a, u8, &.{ item.text, "x" }) else item.text;
++        const tokens = try TestText.encode(undefined, a, text, false);
++        const body = try std.fmt.allocPrint(a, "{s},\"max_tokens\":{d}", .{ item.request, item.text.len + @as(usize, @intFromBool(!item.cut)) });
++        var backend: CallEngine = .{ .tokens = tokens, .batched = false };
++        const whole = try sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, ",\"stream\":false}" }), .{});
++        const streamed = try sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, ",\"stream\":true}" }), .{});
++        try std.testing.expectEqual(@as(?u16, 200), whole.status);
++        try std.testing.expect(streamed.opened and streamed.status == null);
++        try std.testing.expectEqualStrings(item.text, whole.content());
++        try std.testing.expectEqualStrings(whole.content(), streamed.content());
++        try std.testing.expectEqual(whole.finish, streamed.finish);
++        try std.testing.expectEqualStrings(if (item.cut) "length" else "stop", @tagName(whole.finish.?));
++        try std.testing.expectEqual(@as(usize, 0), whole.calls + streamed.calls);
++    }
++}
++
++test "tool_choice none keeps tools in rendered prompt for prefix cache while forbidding tool calls (#272)" {
++    const api = @import("engine_api");
++    const server_mod = @import("server.zig");
++    const model_text = @import("model_text.zig");
++    const errors = @import("errors.zig");
++    const openai = @import("openai.zig");
++    const anthropic_translate = @import("anthropic_translate.zig");
++    const responses_translate = @import("responses_translate.zig");
++    const tokens_mod = @import("tokens.zig");
++    const Conn = @import("http_conn.zig").Conn;
++
++    const ToolPromptText = struct {
++        fn text(t: *@This()) model_text.Text {
++            return .{ .ctx = t, .vtable = &.{
++                .encode = TestText.encode,
++                .decode = decode,
++                .token_id = tokenId,
++                .token_string = tokenString,
++                .vocab_size = vocabSize,
++                .eos_ids = eosIds,
++                .render = render,
++                .template_source = templateSource,
++            } };
++        }
++        fn decode(_: *anyopaque, a: std.mem.Allocator, ids: []const u32) std.mem.Allocator.Error![]u8 {
++            const out = try a.alloc(u8, ids.len);
++            for (ids, out) |id, *b| b.* = @intCast(id);
++            return out;
++        }
++        fn tokenId(_: *anyopaque, _: []const u8) ?u32 {
++            return null;
++        }
++        fn tokenString(_: *anyopaque, a: std.mem.Allocator, id: u32) std.mem.Allocator.Error![]u8 {
++            return std.fmt.allocPrint(a, "{d}", .{id});
++        }
++        fn vocabSize(_: *anyopaque) u32 {
++            return 256;
++        }
++        fn eosIds(_: *anyopaque) []const u32 {
++            return &.{};
++        }
++        fn templateSource(_: *anyopaque) []const u8 {
++            return "";
++        }
++        fn render(_: *anyopaque, a: std.mem.Allocator, _: json.Value, opts: model_text.RenderOptions, _: *[]const u8) model_text.Error!model_text.Rendered {
++            if (opts.tools) |tools| {
++                const tj = try json.stringify(a, tools, .{ .ascii = false });
++                return .{ .text = try std.mem.concat(a, u8, &.{ "TOOLS:", tj, "\nUSER:x" }) };
++            }
++            return .{ .text = try a.dupe(u8, "USER:x") };
++        }
++    };
++
++    const CaptureEngine = struct {
++        reply_tokens: []const u32,
++        last_prompt: []u32 = &.{},
++        last_tools_json: []u8 = &.{},
++        gpa: std.mem.Allocator,
++
++        fn engine(e: *@This()) api.Engine {
++            return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
++        }
++        fn info(_: *anyopaque) api.Info {
++            return .{ .context_window = 4096 };
++        }
++        fn cancel(_: *anyopaque, _: api.Id) void {}
++        fn status(_: *anyopaque, _: *api.Status, _: []u32) void {}
++        fn memory(_: *anyopaque, _: bool) ?api.Memory {
++            return null;
++        }
++        fn submit(ctx: *anyopaque, id: api.Id, req: *const api.Request, sink: api.Sink) api.SubmitError!void {
++            const e: *@This() = @ptrCast(@alignCast(ctx));
++            e.last_prompt = e.gpa.dupe(u32, req.prompt) catch unreachable;
++            e.last_tools_json = e.gpa.dupe(u8, req.tools_json) catch unreachable;
++            sink.event(sink.ctx, id, &.{ .prefilled = 0 });
++            sink.event(sink.ctx, id, &.{ .tokens = e.reply_tokens });
++            sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
++        }
++    };
++
++    const NoHistory = struct {
++        pub fn conversation(_: @This(), _: *errors.Cx, _: json.Value) errors.Refused![]json.Value {
++            return &.{};
++        }
++    };
++
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const dsml_call = spellings[1].prefix ++ "hello" ++ spellings[1].suffix;
++    const reply_tokens = try TestText.encode(undefined, a, dsml_call, false);
++
++    var text: ToolPromptText = .{};
++    var cap: CaptureEngine = .{ .reply_tokens = reply_tokens, .gpa = a };
++    var srv = try server_mod.Server.init(std.testing.allocator, std.testing.io, cap.engine(), text.text(), .{
++        .served_name = "test-model",
++        .model_ids = &.{"test-model"},
++        .enable_thinking = false,
++        .use_drafts = false,
++    }, null);
++    defer srv.deinit();
++
++    const CapOut = struct {
++        gpa: std.mem.Allocator,
++        status: ?u16 = null,
++        opened: bool = false,
++        calls: usize = 0,
++        finish: []const u8 = "",
++        content: std.ArrayList(u8) = .empty,
++
++        fn out(c: *@This()) openai.Out {
++            return .{ .ctx = c, .vt = &.{ .open = open, .event = event, .reply = reply } };
++        }
++        fn open(ctx: *anyopaque, _: usize) error{Closed}!void {
++            const c: *@This() = @ptrCast(@alignCast(ctx));
++            c.opened = true;
++        }
++        fn event(ctx: *anyopaque, payload: ?json.Value) error{Closed}!void {
++            const c: *@This() = @ptrCast(@alignCast(ctx));
++            const p = payload orelse return;
++            if (p.get("choices")) |ch| if (ch == .array and ch.array.len > 0) {
++                if (ch.array[0].strField("finish_reason")) |fr| c.finish = c.gpa.dupe(u8, fr) catch unreachable;
++                if (ch.array[0].get("delta")) |d| {
++                    if (d.strField("content")) |s| c.content.appendSlice(c.gpa, s) catch unreachable;
++                    if (d.get("tool_calls")) |tc| if (tc == .array) for (tc.array) |call| {
++                        if (call.get("id") != null) c.calls += 1;
++                    };
++                }
++            };
++        }
++        fn reply(ctx: *anyopaque, status: u16, payload: json.Value) void {
++            const c: *@This() = @ptrCast(@alignCast(ctx));
++            c.status = status;
++            if (payload.get("choices")) |ch| if (ch == .array and ch.array.len > 0) {
++                if (ch.array[0].strField("finish_reason")) |fr| c.finish = c.gpa.dupe(u8, fr) catch unreachable;
++                if (ch.array[0].get("message")) |m| {
++                    if (m.strField("content")) |s| c.content.appendSlice(c.gpa, s) catch unreachable;
++                    if (m.get("tool_calls")) |tc| if (tc == .array) {
++                        c.calls += tc.array.len;
++                    };
++                }
++            };
++        }
++    };
++
++    // 1. OpenAI Chat Completions: auto vs none vs empty tools
++    const runChat = struct {
++        fn run(s: *server_mod.Server, alloc: std.mem.Allocator, raw_body: []const u8) !CapOut {
++            const raw = (try json.parse(alloc, raw_body)).ok;
++            var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = alloc };
++            var seen: CapOut = .{ .gpa = alloc };
++            openai.run(s, alloc, seen.out(), .{ .conn = &conn }, true, raw);
++            return seen;
++        }
++    }.run;
++
++    const auto_whole = try runChat(srv, a, dsml_body ++ ",\"tool_choice\":\"auto\",\"stream\":false}");
++    const auto_prompt = cap.last_prompt;
++    const auto_tools_json = cap.last_tools_json;
++    try std.testing.expectEqual(@as(?u16, 200), auto_whole.status);
++    try std.testing.expectEqual(@as(usize, 1), auto_whole.calls);
++    try std.testing.expectEqualStrings("tool_calls", auto_whole.finish);
++
++    const none_whole = try runChat(srv, a, dsml_body ++ ",\"tool_choice\":\"none\",\"stream\":false}");
++    const none_prompt = cap.last_prompt;
++    const none_tools_json = cap.last_tools_json;
++    try std.testing.expectEqual(@as(?u16, 200), none_whole.status);
++    try std.testing.expectEqual(@as(usize, 0), none_whole.calls);
++    try std.testing.expectEqualStrings("stop", none_whole.finish);
++    try std.testing.expectEqualStrings(dsml_call, none_whole.content.items);
++    try std.testing.expectEqualSlices(u32, auto_prompt, none_prompt);
++    try std.testing.expectEqualStrings(auto_tools_json, none_tools_json);
++
++    const none_stream = try runChat(srv, a, dsml_body ++ ",\"tool_choice\":\"none\",\"stream\":true}");
++    try std.testing.expect(none_stream.opened and none_stream.status == null);
++    try std.testing.expectEqual(@as(usize, 0), none_stream.calls);
++    try std.testing.expectEqualStrings("stop", none_stream.finish);
++    try std.testing.expectEqualStrings(dsml_call, none_stream.content.items);
++    try std.testing.expectEqualSlices(u32, auto_prompt, cap.last_prompt);
++
++    const empty_tools_body = "{\"model\":\"test-model\",\"max_tokens\":2000,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[],\"stream\":false}";
++    const empty_whole = try runChat(srv, a, empty_tools_body);
++    try std.testing.expectEqual(@as(?u16, 200), empty_whole.status);
++    try std.testing.expect(cap.last_prompt.len < none_prompt.len);
++
++    // 2. /tokenize (tokens.messageIds) matches rendered prompt for tool_choice none vs auto
++    var cx: errors.Cx = .{ .a = a };
++    const tok_auto = try tokens_mod.messageIds(srv, &cx, (try json.parse(a, dsml_body ++ ",\"tool_choice\":\"auto\"}")).ok);
++    const tok_none = try tokens_mod.messageIds(srv, &cx, (try json.parse(a, dsml_body ++ ",\"tool_choice\":\"none\"}")).ok);
++    try std.testing.expectEqualSlices(u32, tok_auto, tok_none);
++    try std.testing.expectEqualSlices(u32, auto_prompt, tok_none);
++
++    // 3. Anthropic Messages translation with tool_choice: {"type":"none"}
++    const anth_none_body =
++        "{\"model\":\"test-model\",\"max_tokens\":2000,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," ++
++        "\"tools\":[{\"name\":\"lookup\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":{\"type\":\"none\"},\"stream\":false}";
++    const anth_chat = try anthropic_translate.translate(&cx, (try json.parse(a, anth_none_body)).ok, false);
++    var anth_conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
++    var anth_seen: CapOut = .{ .gpa = a };
++    openai.run(srv, a, anth_seen.out(), .{ .conn = &anth_conn }, true, anth_chat);
++    try std.testing.expectEqual(@as(?u16, 200), anth_seen.status);
++    try std.testing.expectEqual(@as(usize, 0), anth_seen.calls);
++    try std.testing.expectEqualStrings("stop", anth_seen.finish);
++    try std.testing.expect(cap.last_tools_json.len > 0);
++    try std.testing.expect(cap.last_prompt.len > 6);
++
++    // 4. Responses translation with tool_choice: "none"
++    const resp_none_body =
++        "{\"model\":\"test-model\",\"input\":\"x\",\"tools\":[{\"type\":\"function\",\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}],\"tool_choice\":\"none\"}";
++    const resp_chat = (try responses_translate.translate(&cx, (try json.parse(a, resp_none_body)).ok, NoHistory{})).chat;
++    var resp_conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
++    var resp_seen: CapOut = .{ .gpa = a };
++    openai.run(srv, a, resp_seen.out(), .{ .conn = &resp_conn }, true, resp_chat);
++    try std.testing.expectEqual(@as(?u16, 200), resp_seen.status);
++    try std.testing.expectEqual(@as(usize, 0), resp_seen.calls);
++    try std.testing.expectEqualStrings("stop", resp_seen.finish);
++    try std.testing.expect(cap.last_tools_json.len > 0);
++    try std.testing.expect(cap.last_prompt.len > 6);
++}
+diff --git a/zig/src/server/tokens.zig b/zig/src/server/tokens.zig
+index 6f528cf5..94a332fb 100644
+--- a/zig/src/server/tokens.zig
++++ b/zig/src/server/tokens.zig
+@@ -28,7 +28,7 @@ pub fn messageIds(srv: *Server, cx: *Cx, body: Value) errors.Refused![]const u32
+     const generation = try flag(cx, body, "add_generation_prompt", true);
+     const normalized = try messages.normalizeWith(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.media());
+     const msgs = try @import("deferred_tools.zig").resolve(cx, normalized, body.get("tools"), srv.text.deferred_native);
+-    const tools = tool_specs.active(cx, body.get("tools"), body.get("tool_choice")) catch |e| switch (e) {
++    const tools = tool_specs.rendered(cx, body.get("tools"), body.get("tool_choice")) catch |e| switch (e) {
+         error.Refused => return cx.refuse(cx.message), // a ValueError here is a RequestError
+         else => |x| return x,
+     };
+diff --git a/zig/src/server/tool_dsml.zig b/zig/src/server/tool_dsml.zig
+index 116d2d5c..087174f6 100644
+--- a/zig/src/server/tool_dsml.zig
++++ b/zig/src/server/tool_dsml.zig
+@@ -1,4 +1,4 @@
+-//! DeepSeek's DSML tool-call blocks, ``<｜DSML｜tool_calls>`` and V4.1's spaced ``<｜DSML｜ calls>``, as calls.
++//! DeepSeek's DSML tool-call blocks, ``<｜DSML｜tool_calls>``, V4.1's spaced ``<｜DSML｜ calls>``, and ``<｜DSML｜function_calls>``, as calls.
+ const std = @import("std");
+ const json = @import("json");
+ const reply_text = @import("reply_text.zig");
+@@ -17,6 +17,9 @@ pub const Spelling = struct {
+     invoke_close: []const u8,
+     param_open: []const u8,
+     param_close: []const u8,
++    /// Optional alternate parameter tag spelling (used by ``function_calls``, which appears with spaced xgrammar or unspaced native parameter tags).
++    alt_param_open: ?[]const u8 = null,
++    alt_param_close: ?[]const u8 = null,
+ };
+ 
+ fn spelled(comptime block: [2][]const u8, comptime sep: []const u8) Spelling {
+@@ -34,10 +37,12 @@ fn spelled(comptime block: [2][]const u8, comptime sep: []const u8) Spelling {
+ /// Existing tool_calls and spaced calls, followed by the structural grammar's function_calls envelope.
+ pub const spellings = [_]Spelling{ spelled(reply_text.calls[2], ""), spelled(reply_text.calls[4], " "), grammarSpelling() };
+ 
+-/// xgrammar deepseek_v4_1_xml writes spaced parameter tags inside the canonical unspaced invokes.
++/// xgrammar deepseek_v4_1_xml writes spaced parameter tags inside unspaced invokes, while native DeepSeek writes unspaced parameter tags.
+ fn grammarSpelling() Spelling {
+     var sp = spelled(reply_text.calls[5], "");
+     const parameters = spelled(reply_text.calls[5], " ");
++    sp.alt_param_open = sp.param_open;
++    sp.alt_param_close = sp.param_close;
+     sp.param_open = parameters.param_open;
+     sp.param_close = parameters.param_close;
+     return sp;
+@@ -57,9 +62,267 @@ pub fn findOpen(text: []const u8, from: usize) ?Opener {
+     return first;
+ }
+ 
++/// Result of matching a nested DSML opener tag inside a parameter value.
++pub const NestedMatch = union(enum) { whole: usize, part, no };
++
++const string_flag = "\" string=\"true\">";
++const json_flag = "\" string=\"false\">";
++const bare_flag = "\">";
++const esc_string_flag = "\\\" string=\\\"true\\\">";
++const esc_json_flag = "\\\" string=\\\"false\\\">";
++const esc_bare_flag = "\\\">";
++
++/// Matches a complete nested ``<...invoke name="...">`` (or JSON-escaped ``name=\"...\">``) at ``lt``.
++/// A malformed header without its closing ``>`` (such as ``<｜DSML｜invoke name="probe"``) returns ``.no``.
++pub fn matchNestedInvokeOpen(text: []const u8, lt: usize, sp: *const Spelling) NestedMatch {
++    const rest = text[lt..];
++    const base = sp.invoke_open[0 .. sp.invoke_open.len - 1]; // up to `name=`
++    if (!std.mem.startsWith(u8, rest, base)) {
++        return if (std.mem.startsWith(u8, base, rest)) .part else .no;
++    }
++    var i = lt + base.len;
++    if (i >= text.len) return .part;
++    const escaped = text[i] == '\\';
++    if (escaped) {
++        i += 1;
++        if (i >= text.len) return .part;
++    }
++    if (text[i] != '"') return .no;
++    i += 1;
++    while (i < text.len) : (i += 1) {
++        const c = text[i];
++        if (c == '\n' or c == '\r' or c == '<' or c == '>') return .no;
++        if (escaped) {
++            if (c == '\\') {
++                if (i + 1 >= text.len) return .part;
++                if (text[i + 1] == '"') {
++                    if (i + 2 >= text.len) return .part;
++                    return if (text[i + 2] == '>') .{ .whole = i + 3 } else .no;
++                }
++                i += 1;
++                continue;
++            }
++            if (c == '"') return .no;
++        } else if (c == '"') {
++            if (i + 1 >= text.len) return .part;
++            return if (text[i + 1] == '>') .{ .whole = i + 2 } else .no;
++        }
++    }
++    return .part;
++}
++
++/// Matches a complete nested ``<...parameter name="..." ...>`` (or JSON-escaped equivalent) at ``lt``.
++pub fn matchNestedParamOpen(text: []const u8, lt: usize, param_open: []const u8) NestedMatch {
++    const rest = text[lt..];
++    const base = param_open[0 .. param_open.len - 1]; // up to `name=`
++    if (!std.mem.startsWith(u8, rest, base)) {
++        return if (std.mem.startsWith(u8, base, rest)) .part else .no;
++    }
++    var i = lt + base.len;
++    if (i >= text.len) return .part;
++    const escaped = text[i] == '\\';
++    if (escaped) {
++        i += 1;
++        if (i >= text.len) return .part;
++    }
++    if (text[i] != '"') return .no;
++    i += 1;
++    while (i < text.len) : (i += 1) {
++        const c = text[i];
++        if (c == '\n' or c == '\r' or c == '<' or c == '>') return .no;
++        if (escaped) {
++            if (c == '\\') {
++                if (i + 1 >= text.len) return .part;
++                if (text[i + 1] == '"') {
++                    const flag = text[i..];
++                    inline for (.{ esc_string_flag, esc_json_flag, esc_bare_flag }) |f| {
++                        if (std.mem.startsWith(u8, flag, f)) return .{ .whole = i + f.len };
++                    }
++                    inline for (.{ esc_string_flag, esc_json_flag, esc_bare_flag }) |f| {
++                        if (std.mem.startsWith(u8, f, flag)) return .part;
++                    }
++                    return .no;
++                }
++                i += 1;
++                continue;
++            }
++            if (c == '"') return .no;
++        } else if (c == '"') {
++            const flag = text[i..];
++            inline for (.{ string_flag, json_flag, bare_flag }) |f| {
++                if (std.mem.startsWith(u8, flag, f)) return .{ .whole = i + f.len };
++            }
++            inline for (.{ string_flag, json_flag, bare_flag }) |f| {
++                if (std.mem.startsWith(u8, f, flag)) return .part;
++            }
++            return .no;
++        }
++    }
++    return .part;
++}
++
++const ScanResult = union(enum) { closed: usize, incomplete, malformed };
++
++/// Scans a parameter value starting at ``start`` until its balanced closing ``param_close``.
++/// Balanced nested DSML blocks, invokes, and parameters inside the value stay literal text.
++pub fn scanParamValue(text: []const u8, start: usize, sp: *const Spelling, param_open: []const u8, param_close: []const u8) ScanResult {
++    var param_depth: usize = 1;
++    var invoke_depth: usize = 0;
++    var block_depth: usize = 0;
++    var at = start;
++    while (std.mem.indexOfScalarPos(u8, text, at, '<')) |lt| {
++        const rest = text[lt..];
++        if (std.mem.startsWith(u8, rest, param_close)) {
++            param_depth -= 1;
++            if (param_depth == 0) return .{ .closed = lt };
++            at = lt + param_close.len;
++            continue;
++        }
++        if (std.mem.startsWith(u8, rest, sp.invoke_close)) {
++            if (invoke_depth == 0) return .malformed;
++            invoke_depth -= 1;
++            at = lt + sp.invoke_close.len;
++            continue;
++        }
++        if (std.mem.startsWith(u8, rest, sp.close)) {
++            if (block_depth == 0) return .malformed;
++            block_depth -= 1;
++            at = lt + sp.close.len;
++            continue;
++        }
++        if (std.mem.startsWith(u8, rest, sp.open)) {
++            block_depth += 1;
++            at = lt + sp.open.len;
++            continue;
++        }
++        switch (matchNestedInvokeOpen(text, lt, sp)) {
++            .whole => |after| {
++                invoke_depth += 1;
++                at = after;
++                continue;
++            },
++            .part, .no => {},
++        }
++        switch (matchNestedParamOpen(text, lt, param_open)) {
++            .whole => |after| {
++                param_depth += 1;
++                at = after;
++                continue;
++            },
++            .part, .no => {},
++        }
++        at = lt + 1;
++    }
++    return .incomplete;
++}
++
++fn skipSpace(text: []const u8, from: usize) usize {
++    var i = from;
++    while (i < text.len) {
++        const n = reply_text.spaceAt(text, i);
++        if (n == 0) break;
++        i += n;
++    }
++    return i;
++}
++
++const ParamPair = struct { open: []const u8, close: []const u8 };
++
++fn matchParamOpen(rest: []const u8, sp: *const Spelling, chosen: *?ParamPair) enum { matched, part, no } {
++    if (chosen.*) |p| {
++        if (std.mem.startsWith(u8, rest, p.open)) return .matched;
++        return if (std.mem.startsWith(u8, p.open, rest)) .part else .no;
++    }
++    if (std.mem.startsWith(u8, rest, sp.param_open)) {
++        chosen.* = .{ .open = sp.param_open, .close = sp.param_close };
++        return .matched;
++    }
++    if (sp.alt_param_open) |alt| {
++        if (std.mem.startsWith(u8, rest, alt)) {
++            chosen.* = .{ .open = alt, .close = sp.alt_param_close.? };
++            return .matched;
++        }
++        if (std.mem.startsWith(u8, alt, rest)) return .part;
++    }
++    return if (std.mem.startsWith(u8, sp.param_open, rest)) .part else .no;
++}
++
++/// Structurally scans a DSML block from ``after_open`` to its matching outer ``sp.close``.
++fn scanBlock(text: []const u8, after_open: usize, sp: *const Spelling) ScanResult {
++    var pos = after_open;
++    var invokes_seen: usize = 0;
++    var chosen: ?ParamPair = if (sp.alt_param_open == null) .{ .open = sp.param_open, .close = sp.param_close } else null;
++    while (true) {
++        pos = skipSpace(text, pos);
++        if (pos >= text.len) return .incomplete;
++        const rest = text[pos..];
++        if (std.mem.startsWith(u8, rest, sp.close)) {
++            if (invokes_seen == 0) return .malformed;
++            return .{ .closed = pos + sp.close.len };
++        }
++        if (std.mem.startsWith(u8, rest, sp.invoke_open)) {
++            const name_start = pos + sp.invoke_open.len;
++            const q = std.mem.indexOfScalarPos(u8, text, name_start, '"') orelse {
++                return if (std.mem.indexOf(u8, text[name_start..], sp.close) != null) .malformed else .incomplete;
++            };
++            if (std.mem.indexOf(u8, text[name_start..q], sp.close) != null) return .malformed;
++            if (q + 1 >= text.len) return .incomplete;
++            if (text[q + 1] != '>') return .malformed;
++            pos = q + 2;
++            invokes_seen += 1;
++            while (true) {
++                pos = skipSpace(text, pos);
++                if (pos >= text.len) return .incomplete;
++                const prest = text[pos..];
++                if (std.mem.startsWith(u8, prest, sp.invoke_close)) {
++                    pos += sp.invoke_close.len;
++                    break;
++                }
++                switch (matchParamOpen(prest, sp, &chosen)) {
++                    .matched => {},
++                    .part => return .incomplete,
++                    .no => return if (std.mem.startsWith(u8, sp.invoke_close, prest)) .incomplete else .malformed,
++                }
++                const pair = chosen.?;
++                const ns = pos + pair.open.len;
++                const nq = std.mem.indexOfScalarPos(u8, text, ns, '"') orelse {
++                    if (std.mem.indexOf(u8, text[ns..], sp.invoke_close) != null or std.mem.indexOf(u8, text[ns..], sp.close) != null) return .malformed;
++                    return .incomplete;
++                };
++                if (std.mem.indexOf(u8, text[ns..nq], sp.invoke_close) != null or std.mem.indexOf(u8, text[ns..nq], sp.close) != null) return .malformed;
++                const flag = text[nq..];
++                const flag_len: usize = if (std.mem.startsWith(u8, flag, string_flag))
++                    string_flag.len
++                else if (std.mem.startsWith(u8, flag, json_flag))
++                    json_flag.len
++                else if (std.mem.startsWith(u8, flag, bare_flag))
++                    bare_flag.len
++                else if (std.mem.startsWith(u8, string_flag, flag) or std.mem.startsWith(u8, json_flag, flag) or std.mem.startsWith(u8, bare_flag, flag))
++                    return .incomplete
++                else
++                    return .malformed;
++                const v_start = nq + flag_len;
++                switch (scanParamValue(text, v_start, sp, pair.open, pair.close)) {
++                    .closed => |pe| pos = pe + pair.close.len,
++                    .incomplete => return .incomplete,
++                    .malformed => return .malformed,
++                }
++            }
++            continue;
++        }
++        if (std.mem.startsWith(u8, sp.invoke_open, rest) or std.mem.startsWith(u8, sp.close, rest)) return .incomplete;
++        return .malformed;
++    }
++}
++
+ /// Where the block ``o`` opens ends, past its own spelling's closer; null while it is not closed.
+ pub fn blockEnd(text: []const u8, o: Opener) ?usize {
+-    return (find(text, o.spelling.close, o.at + o.spelling.open.len) orelse return null) + o.spelling.close.len;
++    const after = o.at + o.spelling.open.len;
++    return switch (scanBlock(text, after, o.spelling)) {
++        .closed => |end| end,
++        .incomplete => null,
++        .malformed => (find(text, o.spelling.close, after) orelse return null) + o.spelling.close.len,
++    };
+ }
+ 
+ /// The spelling whose block opener ``text`` starts with.
+@@ -82,56 +345,91 @@ fn find(hay: []const u8, needle: []const u8, from: usize) ?usize {
+     return std.mem.indexOfPos(u8, hay, from, needle);
+ }
+ 
+-fn allSpace(s: []const u8) bool {
+-    return reply_text.pyStrip(s).len == 0;
++/// Strict finiteness check for inferred JSON values: rejects NaN and +/-Infinity (including numeric overflow like 1e400).
++pub fn allFiniteFloats(v: Value) bool {
++    return switch (v) {
++        .float => |f| std.math.isFinite(f),
++        .array => |items| for (items) |item| {
++            if (!allFiniteFloats(item)) break false;
++        } else true,
++        .object => |obj| for (obj.values()) |item| {
++            if (!allFiniteFloats(item)) break false;
++        } else true,
++        else => true,
++    };
+ }
+ 
+-/// Every invoke of a block's inside in spelling ``sp``, or Invalid when anything in it is not a well-formed invoke.
++const ParamKind = enum { string, typed, inferred };
++
++/// Every invoke of a block's inside in spelling ``sp``, or Invalid when any invoke or outer markup is malformed.
+ pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call {
+     var out: std.ArrayList(Call) = .empty;
+-    var at: usize = 0;
+     var pos: usize = 0;
+-    while (find(block, sp.invoke_open, pos)) |s| {
+-        pos = s + 1;
+-        const name_start = s + sp.invoke_open.len;
+-        const q = std.mem.indexOfScalarPos(u8, block, name_start, '"') orelse continue;
+-        if (!std.mem.startsWith(u8, block[q..], "\">")) continue;
+-        const e = find(block, sp.invoke_close, q + 2) orelse continue;
+-        if (!allSpace(block[at..s])) return error.Invalid;
+-        at = e + sp.invoke_close.len;
+-        pos = at;
+-        const body = block[q + 2 .. e];
++    var chosen: ?ParamPair = if (sp.alt_param_open == null) .{ .open = sp.param_open, .close = sp.param_close } else null;
++    while (true) {
++        pos = skipSpace(block, pos);
++        if (pos >= block.len) break;
++        if (!std.mem.startsWith(u8, block[pos..], sp.invoke_open)) return error.Invalid;
++        const name_start = pos + sp.invoke_open.len;
++        const q = std.mem.indexOfScalarPos(u8, block, name_start, '"') orelse return error.Invalid;
++        if (!std.mem.startsWith(u8, block[q..], "\">")) return error.Invalid;
++        const invoke_name = reply_text.pyStrip(block[name_start..q]);
++        pos = q + 2;
+         const arguments = try json.newObject(a);
+-        var p: usize = 0;
+-        var kept: usize = 0;
+-        var residue: std.ArrayList(u8) = .empty;
+-        while (find(body, sp.param_open, p)) |ps| {
+-            p = ps + 1;
+-            const ns = ps + sp.param_open.len;
+-            const nq = std.mem.indexOfScalarPos(u8, body, ns, '"') orelse continue;
+-            const flag = body[nq..];
+-            const is_string = std.mem.startsWith(u8, flag, "\" string=\"true\">");
+-            if (!is_string and !std.mem.startsWith(u8, flag, "\" string=\"false\">")) continue;
+-            const v_start = nq + (if (is_string) "\" string=\"true\">".len else "\" string=\"false\">".len);
+-            const pe = find(body, sp.param_close, v_start) orelse continue;
+-            const value = body[v_start..pe];
+-            try residue.appendSlice(a, body[kept..ps]);
+-            kept = pe + sp.param_close.len;
+-            p = kept;
+-            if (is_string) {
+-                try arguments.put(a, body[ns..nq], .{ .string = value });
+-            } else switch (try json.parseText(a, value)) {
+-                .ok => |v| {
+-                    if (!tool_params.finiteJson(value) or !tool_params.finiteDecoded(v)) return error.Invalid;
+-                    try arguments.put(a, body[ns..nq], v);
++        while (true) {
++            pos = skipSpace(block, pos);
++            if (pos >= block.len) return error.Invalid;
++            const rest = block[pos..];
++            if (std.mem.startsWith(u8, rest, sp.invoke_close)) {
++                pos += sp.invoke_close.len;
++                break;
++            }
++            if (matchParamOpen(rest, sp, &chosen) != .matched) return error.Invalid;
++            const pair = chosen.?;
++            const ns = pos + pair.open.len;
++            const nq = std.mem.indexOfScalarPos(u8, block, ns, '"') orelse return error.Invalid;
++            if (std.mem.indexOf(u8, block[ns..nq], sp.invoke_close) != null or std.mem.indexOf(u8, block[ns..nq], sp.close) != null) return error.Invalid;
++            const flag = block[nq..];
++            const kind: ParamKind = if (std.mem.startsWith(u8, flag, string_flag))
++                .string
++            else if (std.mem.startsWith(u8, flag, json_flag))
++                .typed
++            else if (std.mem.startsWith(u8, flag, bare_flag))
++                .inferred
++            else
++                return error.Invalid;
++            const flag_len: usize = switch (kind) {
++                .string => string_flag.len,
++                .typed => json_flag.len,
++                .inferred => bare_flag.len,
++            };
++            const v_start = nq + flag_len;
++            const pe = switch (scanParamValue(block, v_start, sp, pair.open, pair.close)) {
++                .closed => |end| end,
++                .incomplete, .malformed => return error.Invalid,
++            };
++            const value = block[v_start..pe];
++            pos = pe + pair.close.len;
++            switch (kind) {
++                .string => try arguments.put(a, block[ns..nq], .{ .string = value }),
++                .typed => switch (try json.parseText(a, value)) {
++                    .ok => |v| {
++                        if (!tool_params.finiteJson(value) or !tool_params.finiteDecoded(v)) return error.Invalid;
++                        try arguments.put(a, block[ns..nq], v);
++                    },
++                    .err => return error.Invalid,
++                },
++                .inferred => switch (try json.parseText(a, value)) {
++                    .ok => |v| {
++                        if (!tool_params.finiteJson(value) or !allFiniteFloats(v)) return error.Invalid;
++                        try arguments.put(a, block[ns..nq], v);
++                    },
++                    .err => try arguments.put(a, block[ns..nq], .{ .string = value }),
+                 },
+-                .err => return error.Invalid,
+             }
+         }
+-        try residue.appendSlice(a, body[kept..]);
+-        if (!allSpace(residue.items)) return error.Invalid;
+-        try out.append(a, .{ .name = reply_text.pyStrip(block[name_start..q]), .arguments = .{ .object = arguments } });
++        try out.append(a, .{ .name = invoke_name, .arguments = .{ .object = arguments } });
+     }
+-    if (out.items.len == 0 or !allSpace(block[at..])) return error.Invalid;
++    if (out.items.len == 0) return error.Invalid;
+     return out.items;
+ }
+diff --git a/zig/src/server/tool_dsml_reply_test.zig b/zig/src/server/tool_dsml_reply_test.zig
+index b1e1730c..4a998bd5 100644
+--- a/zig/src/server/tool_dsml_reply_test.zig
++++ b/zig/src/server/tool_dsml_reply_test.zig
+@@ -150,3 +150,198 @@ test "a DSML block that breaks after its header: the whole reply keeps it as tex
+     try std.testing.expectEqualStrings("stop", seen[1].finish);
+     try std.testing.expectEqualStrings(seen[0].content, seen[1].content);
+ }
++
++test "DSML parameter omitting string= parses finite JSON or string, whole and streamed (#176)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const body = try chatBody(a, t.tools_text, ",\"max_tokens\":2000");
++    for (spellings) |*sp| {
++        const first = try t.invoke(a, sp, "lookup", &.{ .{ "__labels__", false, "{\"running\":\"Searching\",\"completed\":\"Done\"}" }, .{ "q", true, "first" } });
++        const second = try std.mem.concat(a, u8, &.{
++            sp.invoke_open,  "lookup\">\n",
++            sp.param_open,   "__labels__\">{\"running\":\"Second\",\"completed\":\"Done\"}",
++            sp.param_close,  "\n",
++            sp.param_open,   "q\">plain text",
++            sp.param_close,  "\n",
++            sp.invoke_close,
++        });
++        const seen = try agree(a, try t.block(a, sp, &.{ first, second }), body);
++        try std.testing.expectEqual(@as(usize, 2), seen.calls);
++        try std.testing.expectEqualStrings("{\"__labels__\":{\"running\":\"Searching\",\"completed\":\"Done\"},\"q\":\"first\"}{\"__labels__\":{\"running\":\"Second\",\"completed\":\"Done\"},\"q\":\"plain text\"}", seen.args);
++        try std.testing.expectEqualStrings("tool_calls", seen.finish);
++    }
++}
++
++test "DSML malformed parameter in sibling invoke rejects whole block without duplicating streamed calls (#176)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const body = try chatBody(a, t.tools_text, ",\"max_tokens\":2000");
++    const sp = &spellings[1];
++    const good = try t.invoke(a, sp, "lookup", &.{.{ "q", true, "valid" }});
++    const bad_colon = try std.mem.concat(a, u8, &.{ sp.invoke_open, "lookup\">", sp.param_open, "__labels__\": {\"running\":\"x\"}", sp.param_close, sp.invoke_close });
++    const bad_flag = try std.mem.concat(a, u8, &.{ sp.invoke_open, "lookup\">", sp.param_open, "q\" string=\"yes\">x", sp.param_close, sp.invoke_close });
++    for ([_][]const u8{ bad_colon, bad_flag }) |bad| {
++        const seen = try both(a, try t.block(a, sp, &.{ good, bad }), body, false);
++        try std.testing.expectEqual(@as(usize, 0), seen[0].calls);
++        try std.testing.expectEqualStrings("stop", seen[0].finish);
++        // Streaming must NOT re-emit the already-streamed valid call after sibling rejection.
++        try std.testing.expectEqual(@as(usize, 2), seen[1].calls);
++        try std.testing.expectEqualStrings("{\"q\":\"valid\"}", seen[1].args);
++        try std.testing.expectEqualStrings("stop", seen[1].finish);
++    }
++}
++
++test "DSML inferred numeric overflow (1e400) is rejected whole and streamed (#176)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const body = try chatBody(a, t.tools_text, ",\"max_tokens\":2000");
++    const sp = &spellings[1];
++    for ([_][]const u8{ "1e400", "{\"nested\":[1e400]}" }) |bad_val| {
++        const inv = try std.mem.concat(a, u8, &.{ sp.invoke_open, "lookup\">", sp.param_open, "n\">", bad_val, sp.param_close, sp.invoke_close });
++        const seen = try both(a, try t.block(a, sp, &.{inv}), body, false);
++        try std.testing.expectEqual(@as(usize, 0), seen[0].calls);
++        try std.testing.expectEqualStrings("stop", seen[0].finish);
++        try std.testing.expectEqualStrings("stop", seen[1].finish);
++    }
++}
++
++test "DSML cross-chunk rollback on inferred NaN/1e400 never expands empty output list or forgets flushed calls (#176)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const sp = &spellings[1];
++    const tools = (try json.parse(a, t.tools_text)).ok.array;
++    // Case 1: block 1 completes, block 2 begins with inferred NaN in chunk 1, closes in chunk 2.
++    {
++        var streamer = try @import("tool_stream.zig").Streamer.init(a, tools);
++        const first_block = try t.block(a, sp, &.{try t.invoke(a, sp, "lookup", &.{.{ "q", true, "ok" }})});
++        const chunk1 = try std.mem.concat(a, u8, &.{ first_block, sp.open, sp.invoke_open, "lookup\">", sp.param_open, "n\">NaN" });
++        var out1: std.ArrayList(json.Value) = .empty;
++        try streamer.feed(chunk1, &out1);
++        try std.testing.expect(out1.items.len > 0);
++        const chunk2 = try std.mem.concat(a, u8, &.{ chunk1, sp.param_close, sp.invoke_close, sp.close });
++        var out2: std.ArrayList(json.Value) = .empty;
++        try streamer.feed(chunk2, &out2);
++        try std.testing.expectEqual(@as(usize, 0), out2.items.len);
++        try std.testing.expectEqual(@as(usize, 0), out2.capacity);
++        try std.testing.expect(streamer.streamed);
++        try std.testing.expect(streamer.state == .abort);
++    }
++    // Case 2: single block emits valid invoke 0 in chunk 1 (streamed_start=false), then hits inferred 1e400 in chunk 2.
++    // streamed MUST stay true so final response handling never replays invoke 0.
++    {
++        var streamer = try @import("tool_stream.zig").Streamer.init(a, tools);
++        const good = try t.invoke(a, sp, "lookup", &.{.{ "q", true, "ok" }});
++        const chunk1 = try std.mem.concat(a, u8, &.{ sp.open, good, sp.invoke_open, "lookup\">", sp.param_open, "n\">1e400" });
++        var out1: std.ArrayList(json.Value) = .empty;
++        try streamer.feed(chunk1, &out1);
++        try std.testing.expect(out1.items.len > 0);
++        try std.testing.expect(streamer.streamed);
++        const chunk2 = try std.mem.concat(a, u8, &.{ chunk1, sp.param_close, sp.invoke_close, sp.close });
++        var out2: std.ArrayList(json.Value) = .empty;
++        try streamer.feed(chunk2, &out2);
++        try std.testing.expectEqual(@as(usize, 0), out2.items.len);
++        try std.testing.expect(streamer.streamed);
++        try std.testing.expectEqual(@as(i64, 1), streamer.index);
++        try std.testing.expect(streamer.state == .abort);
++    }
++}
++
++test "DSML string argument containing nested DSML markup and malformed opener parses whole and streamed (#266)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools_266 =
++        "[{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}}}}}," ++
++        "{\"type\":\"function\",\"function\":{\"name\":\"http_request\",\"parameters\":{\"type\":\"object\",\"properties\":{\"headers\":{\"type\":\"object\"},\"body\":{\"type\":\"string\"}}}}}," ++
++        "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}]";
++    const body = try chatBody(a, tools_266, ",\"max_tokens\":2000");
++    const note =
++        "# DSML parsing notes\n\n" ++
++        "A DeepSeek tool-call block starts with a header line like:\n" ++
++        "<｜DSML｜function_calls>\n" ++
++        "<｜DSML｜invoke name=\"read_file\">\n" ++
++        "<｜DSML｜parameter name=\"path\" string=\"true\">ops/index.md</｜DSML｜parameter>\n" ++
++        "</｜DSML｜invoke>\n" ++
++        "</｜DSML｜function_calls>\n\n" ++
++        "A malformed header such as `<｜DSML｜invoke name=\"probe\"` (no closing bracket) must not swallow the block.\n" ++
++        "Hermes-style calls look like <tool_call>{\"name\": \"x\", \"arguments\": {}}</tool_call> and are plain text here.";
++
++    // Native unspaced <｜DSML｜function_calls> (with unspaced <｜DSML｜parameter>) matching the #266 report.
++    const unspaced_fc = try std.mem.concat(a, u8, &.{
++        "<｜DSML｜function_calls>\n",
++        "<｜DSML｜invoke name=\"write_file\">\n",
++        "<｜DSML｜parameter name=\"path\" string=\"true\">notes/dsml-parsing.md</｜DSML｜parameter>\n",
++        "<｜DSML｜parameter name=\"content\" string=\"true\">", note, "</｜DSML｜parameter>\n",
++        "</｜DSML｜invoke>\n",
++        "<｜DSML｜invoke name=\"http_request\">\n",
++        "<｜DSML｜parameter name=\"headers\" string=\"false\">{\"X-Trace-Header\":\"<｜DSML｜invoke name=\\\"probe\\\"\"}</｜DSML｜parameter>\n",
++        "<｜DSML｜parameter name=\"body\" string=\"true\">", note, "</｜DSML｜parameter>\n",
++        "</｜DSML｜invoke>\n",
++        "</｜DSML｜function_calls>",
++    });
++    const seen_fc = try agree(a, unspaced_fc, body);
++    try std.testing.expectEqual(@as(usize, 2), seen_fc.calls);
++    try std.testing.expectEqualStrings("", seen_fc.content);
++    try std.testing.expectEqualStrings("tool_calls", seen_fc.finish);
++    const parsed_fc = try @import("tool_parse.zig").parse(a, unspaced_fc, (try json.parse(a, tools_266)).ok.array, null);
++    try std.testing.expectEqual(@as(usize, 0), parsed_fc.rejected_envelopes);
++    try std.testing.expectEqual(@as(usize, 2), parsed_fc.calls.?.len);
++    const fc_args0 = (try json.parse(a, parsed_fc.calls.?[0].get("function").?.strField("arguments").?)).ok;
++    try std.testing.expectEqualStrings("notes/dsml-parsing.md", fc_args0.strField("path").?);
++    try std.testing.expectEqualStrings(note, fc_args0.strField("content").?);
++    const fc_args1 = (try json.parse(a, parsed_fc.calls.?[1].get("function").?.strField("arguments").?)).ok;
++    try std.testing.expectEqualStrings(note, fc_args1.strField("body").?);
++
++    // Same-spelling nested DSML inside every spelling (tool_calls, spaced calls, xgrammar function_calls).
++    for (spellings) |*sp| {
++        const inner_note = try std.mem.concat(a, u8, &.{
++            "Example:\n", sp.open, "\n", sp.invoke_open, "read_file\">\n",
++            sp.param_open, "path\" string=\"true\">ops/index.md", sp.param_close, "\n",
++            sp.invoke_close, "\n", sp.close, "\nMalformed: ", sp.invoke_open, "probe\" trailing",
++        });
++        const inv1 = try t.invoke(a, sp, "write_file", &.{ .{ "path", true, "a.md" }, .{ "content", true, inner_note } });
++        const inv2 = try t.invoke(a, sp, "http_request", &.{ .{ "headers", false, "{\"X-Trace-Header\":\"<｜DSML｜invoke name=\\\"probe\\\"\"}" }, .{ "body", true, inner_note } });
++        const reply = try t.block(a, sp, &.{ inv1, inv2 });
++        const seen = try agree(a, reply, body);
++        try std.testing.expectEqual(@as(usize, 2), seen.calls);
++        try std.testing.expectEqualStrings("", seen.content);
++        try std.testing.expectEqualStrings("tool_calls", seen.finish);
++    }
++
++    // Unclosed quoted DSML opener inside a string argument still closes cleanly at the outer parameter closer.
++    const quoted_open = try std.mem.concat(a, u8, &.{
++        "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"write_file\">\n",
++        "<｜DSML｜parameter name=\"path\" string=\"true\">doc.md</｜DSML｜parameter>\n",
++        "<｜DSML｜parameter name=\"content\" string=\"true\">Starts with <｜DSML｜function_calls> and <｜DSML｜invoke name=\"x\">.</｜DSML｜parameter>\n",
++        "</｜DSML｜invoke>\n</｜DSML｜function_calls>",
++    });
++    const seen_q = try agree(a, quoted_open, body);
++    try std.testing.expectEqual(@as(usize, 1), seen_q.calls);
++    try std.testing.expectEqualStrings("", seen_q.content);
++    try std.testing.expectEqualStrings("tool_calls", seen_q.finish);
++
++    // JSON-escaped nested DSML inside a typed (string="false") parameter parses whole and streamed.
++    const json_nested = try std.mem.concat(a, u8, &.{
++        "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"http_request\">\n",
++        "<｜DSML｜parameter name=\"headers\" string=\"false\">{\"example\":\"<｜DSML｜function_calls><｜DSML｜invoke name=\\\"read_file\\\"><｜DSML｜parameter name=\\\"path\\\" string=\\\"true\\\">a</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>\"}</｜DSML｜parameter>\n",
++        "</｜DSML｜invoke>\n</｜DSML｜function_calls>",
++    });
++    const seen_j = try agree(a, json_nested, body);
++    try std.testing.expectEqual(@as(usize, 1), seen_j.calls);
++    try std.testing.expectEqualStrings("", seen_j.content);
++    try std.testing.expectEqualStrings("tool_calls", seen_j.finish);
++
++    // Mixed spaced + unspaced parameters inside <｜DSML｜function_calls> are still rejected.
++    const mixed_fc =
++        "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"write_file\">\n" ++
++        "<｜DSML｜ parameter name=\"path\" string=\"true\">a.md</｜DSML｜ parameter>\n" ++
++        "<｜DSML｜parameter name=\"content\" string=\"true\">hi</｜DSML｜parameter>\n" ++
++        "</｜DSML｜invoke>\n</｜DSML｜function_calls>";
++    const seen_m = try both(a, mixed_fc, body, false);
++    try std.testing.expectEqual(@as(usize, 0), seen_m[0].calls);
++    try std.testing.expectEqualStrings("stop", seen_m[0].finish);
++}
+diff --git a/zig/src/server/tool_dsml_stream.zig b/zig/src/server/tool_dsml_stream.zig
+index ce15b976..b02046b1 100644
+--- a/zig/src/server/tool_dsml_stream.zig
++++ b/zig/src/server/tool_dsml_stream.zig
+@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
+ 
+ const string_flag = "\" string=\"true\">";
+ const json_flag = "\" string=\"false\">";
++const bare_flag = "\">";
+ 
+ /// What the Streamer does after the DSML state machine ran: go on, wait for text, or parse the block at its closer.
+ pub const Next = enum { more, wait, rejected, invalid, outside };
+@@ -19,6 +20,8 @@ pub const Stage = enum { invokes, name, params, key, value };
+ /// The DSML block the Streamer is inside; every index is into the reply text, resumed and never rescanned.
+ pub const Dsml = struct {
+     sp: *const tool_dsml.Spelling = &tool_dsml.spellings[0],
++    param_open: ?[]const u8 = null, // resolved parameter opener for this block (locked on first parameter)
++    param_close: ?[]const u8 = null, // resolved parameter closer for this block
+     start: usize = 0, // the block opener's first byte
+     stage: Stage = .invokes,
+     at: usize = 0, // where the stage's reading resumes
+@@ -26,8 +29,14 @@ pub const Dsml = struct {
+     name: []const u8 = "", // the open invoke's offered name
+     sent: usize = 0, // the block's headers that went out
+     typed: bool = false, // the open value is JSON (``string="false"``)
++    inferred: bool = false, // the open value omitted ``string=...``: finite JSON if valid, else string
++    param_depth: usize = 0, // nesting depth of parameter tags inside the open value
++    invoke_depth: usize = 0, // nesting depth of complete nested invokes inside the open value
++    block_depth: usize = 0, // nesting depth of nested block openers inside the open value
+     value_sent: usize = 0, // the open value's next byte to send
+     output_start: usize = 0, // deltas belonging to earlier blocks stay if this one is invalid
++    emitted_end: usize = 0, // end of `out` after the previous feed() while in this DSML block
++    flushed: bool = false, // true once deltas from this block were already flushed on an earlier chunk
+     index_start: i64 = -1,
+     streamed_start: bool = false,
+ };
+@@ -50,9 +59,10 @@ pub fn feed(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.
+ pub fn cut(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error!void {
+     const d = &s.dsml;
+     if (d.stage != .value) return;
+-    const end = text.len - closerTail(text[@min(d.from, text.len)..], d.sp);
++    const p_close = d.param_close orelse d.sp.param_close;
++    const end = text.len - closerTail(text[@min(d.from, text.len)..], d.sp, p_close);
+     try sendValue(s, text, end, out);
+-    if (d.typed) try send(s, out, try s.a.dupe(u8, s.buffer.items)); // the value's JSON never closed
++    if (d.typed or d.inferred) try send(s, out, try s.a.dupe(u8, s.buffer.items)); // the value never closed
+     s.pos = end;
+ }
+ 
+@@ -103,21 +113,45 @@ fn name(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Erro
+ fn params(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error!Next {
+     const d = &s.dsml;
+     const i = word(text, &d.at) orelse return .wait;
+-    const param = tagAt(text, i, d.sp.param_open);
+     const close = tagAt(text, i, d.sp.invoke_close);
+-    if (param == .whole) {
+-        d.from = i + d.sp.param_open.len;
+-        d.at = d.from;
+-        d.stage = .key;
+-        return .more;
+-    }
+     if (close == .whole) {
+         try send(s, out, if (s.args_open) "}" else "{}");
+         d.at = i + d.sp.invoke_close.len;
+         d.stage = .invokes;
+         return .more;
+     }
+-    return if (param == .part or close == .part) .wait else .rejected;
++    if (d.param_open) |p_open| {
++        const param = tagAt(text, i, p_open);
++        if (param == .whole) {
++            d.from = i + p_open.len;
++            d.at = d.from;
++            d.stage = .key;
++            return .more;
++        }
++        return if (param == .part or close == .part) .wait else .rejected;
++    }
++    const primary = tagAt(text, i, d.sp.param_open);
++    if (primary == .whole) {
++        d.param_open = d.sp.param_open;
++        d.param_close = d.sp.param_close;
++        d.from = i + d.sp.param_open.len;
++        d.at = d.from;
++        d.stage = .key;
++        return .more;
++    }
++    if (d.sp.alt_param_open) |alt_open| {
++        const alt = tagAt(text, i, alt_open);
++        if (alt == .whole) {
++            d.param_open = alt_open;
++            d.param_close = d.sp.alt_param_close.?;
++            d.from = i + alt_open.len;
++            d.at = d.from;
++            d.stage = .key;
++            return .more;
++        }
++        if (alt == .part) return .wait;
++    }
++    return if (primary == .part or close == .part) .wait else .rejected;
+ }
+ 
+ /// A parameter's key: the bytes to the first quote, then its ``string`` flag; its JSON key goes out.
+@@ -133,46 +167,130 @@ fn key(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error
+     d.at = at;
+     const flag = text[at..];
+     const typed = std.mem.startsWith(u8, flag, json_flag);
+-    if (!typed and !std.mem.startsWith(u8, flag, string_flag)) {
+-        return if (std.mem.startsWith(u8, string_flag, flag) or std.mem.startsWith(u8, json_flag, flag)) .wait else .rejected;
++    const is_string = std.mem.startsWith(u8, flag, string_flag);
++    const inferred = !typed and !is_string and std.mem.startsWith(u8, flag, bare_flag);
++    if (!typed and !is_string and !inferred) {
++        return if (std.mem.startsWith(u8, string_flag, flag) or std.mem.startsWith(u8, json_flag, flag) or std.mem.startsWith(u8, bare_flag, flag)) .wait else .rejected;
+     }
+     const quoted = try json.quote(s.a, text[d.from..at], .{ .ascii = false });
+-    try send(s, out, try std.mem.concat(s.a, u8, &.{ if (s.args_open) "," else "{", quoted, if (typed) ":" else ":\"" }));
++    try send(s, out, try std.mem.concat(s.a, u8, &.{ if (s.args_open) "," else "{", quoted, if (typed or inferred) ":" else ":\"" }));
+     s.args_open = true;
+     d.typed = typed;
+-    d.from = at + (if (typed) json_flag.len else string_flag.len);
++    d.inferred = inferred;
++    d.from = at + (if (typed) json_flag.len else if (is_string) string_flag.len else bare_flag.len);
+     d.at = d.from;
+     d.value_sent = d.from;
++    d.param_depth = 1;
++    d.invoke_depth = 0;
++    d.block_depth = 0;
+     s.buffer.clearRetainingCapacity();
+     d.stage = .value;
+     return .more;
+ }
+ 
+ /// A parameter's value: a string's JSON bytes as they arrive, or a JSON value whole at its closer.
++/// Balanced nested DSML markup of the same spelling stays literal value text.
+ fn value(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error!Next {
+     const d = &s.dsml;
+-    const from = @max(d.from, d.at -| (longest(d.sp) - 1));
+-    const end = std.mem.indexOfPos(u8, text, from, d.sp.param_close);
+-    const before = end orelse text.len;
+-    // the invoke or the block closing before the parameter does: tool_dsml rejects it
+-    if (has(text, from, from, before, d.sp.invoke_close) or has(text, from, from, before, d.sp.close)) return .rejected;
+-    const e = end orelse {
+-        try sendValue(s, text, text.len - closerTail(text[@min(d.from, text.len)..], d.sp), out);
+-        d.at = text.len;
+-        return .wait;
+-    };
+-    try sendValue(s, text, e, out);
+-    if (d.typed) {
+-        const v = switch (try json.parseText(s.a, s.buffer.items)) {
+-            .ok => |v| v,
+-            .err => return .rejected,
+-        };
+-        if (!tool_params.finiteJson(s.buffer.items) or !tool_params.finiteDecoded(v)) return .invalid;
+-        try send(s, out, try json.stringify(s.a, v, .{ .ascii = false, .compact = true }));
+-    } else try send(s, out, "\"");
+-    d.at = e + d.sp.param_close.len;
+-    d.stage = .params;
+-    return .more;
++    const p_open = d.param_open orelse d.sp.param_open;
++    const p_close = d.param_close orelse d.sp.param_close;
++    while (std.mem.indexOfScalarPos(u8, text, d.at, '<')) |lt| {
++        const rest = text[lt..];
++        if (std.mem.startsWith(u8, rest, p_close)) {
++            d.param_depth -= 1;
++            if (d.param_depth == 0) {
++                try sendValue(s, text, lt, out);
++                if (d.typed) {
++                    const v = switch (try json.parseText(s.a, s.buffer.items)) {
++                        .ok => |v| v,
++                        .err => return .rejected,
++                    };
++                    if (!tool_params.finiteJson(s.buffer.items) or !tool_params.finiteDecoded(v)) return .invalid;
++                    try send(s, out, try json.stringify(s.a, v, .{ .ascii = false, .compact = true }));
++                } else if (d.inferred) {
++                    switch (try json.parseText(s.a, s.buffer.items)) {
++                        .ok => |v| {
++                            if (!tool_params.finiteJson(s.buffer.items) or !tool_dsml.allFiniteFloats(v)) return .invalid;
++                            try send(s, out, try json.stringify(s.a, v, .{ .ascii = false, .compact = true }));
++                        },
++                        .err => try send(s, out, try json.quote(s.a, s.buffer.items, .{ .ascii = false })),
++                    }
++                } else try send(s, out, "\"");
++                d.at = lt + p_close.len;
++                d.stage = .params;
++                return .more;
++            }
++            d.at = lt + p_close.len;
++            continue;
++        }
++        if (std.mem.startsWith(u8, p_close, rest)) {
++            try sendValue(s, text, lt, out);
++            d.at = lt;
++            return .wait;
++        }
++        if (std.mem.startsWith(u8, rest, d.sp.invoke_close)) {
++            if (d.invoke_depth == 0) return .rejected;
++            d.invoke_depth -= 1;
++            d.at = lt + d.sp.invoke_close.len;
++            continue;
++        }
++        if (std.mem.startsWith(u8, d.sp.invoke_close, rest)) {
++            try sendValue(s, text, lt, out);
++            d.at = lt;
++            return .wait;
++        }
++        if (std.mem.startsWith(u8, rest, d.sp.close)) {
++            if (d.block_depth == 0) return .rejected;
++            d.block_depth -= 1;
++            d.at = lt + d.sp.close.len;
++            continue;
++        }
++        if (std.mem.startsWith(u8, d.sp.close, rest)) {
++            try sendValue(s, text, lt, out);
++            d.at = lt;
++            return .wait;
++        }
++        if (std.mem.startsWith(u8, rest, d.sp.open)) {
++            d.block_depth += 1;
++            d.at = lt + d.sp.open.len;
++            continue;
++        }
++        if (std.mem.startsWith(u8, d.sp.open, rest)) {
++            try sendValue(s, text, lt, out);
++            d.at = lt;
++            return .wait;
++        }
++        switch (tool_dsml.matchNestedInvokeOpen(text, lt, d.sp)) {
++            .whole => |after| {
++                d.invoke_depth += 1;
++                d.at = after;
++                continue;
++            },
++            .part => {
++                try sendValue(s, text, lt, out);
++                d.at = lt;
++                return .wait;
++            },
++            .no => {},
++        }
++        switch (tool_dsml.matchNestedParamOpen(text, lt, p_open)) {
++            .whole => |after| {
++                d.param_depth += 1;
++                d.at = after;
++                continue;
++            },
++            .part => {
++                try sendValue(s, text, lt, out);
++                d.at = lt;
++                return .wait;
++            },
++            .no => {},
++        }
++        d.at = lt + 1;
++    }
++    try sendValue(s, text, text.len, out);
++    d.at = text.len;
++    return .wait;
+ }
+ 
+ /// An arguments piece: out under the invoke's header, which went out before any key or value wrote one.
+@@ -184,7 +302,7 @@ fn send(s: anytype, out: *std.ArrayList(Value), piece: []const u8) Allocator.Err
+ fn sendValue(s: anytype, text: []const u8, end: usize, out: *std.ArrayList(Value)) Allocator.Error!void {
+     const d = &s.dsml;
+     if (end <= d.value_sent) return;
+-    if (d.typed) try s.buffer.appendSlice(s.a, text[d.value_sent..end]) else try send(s, out, try s.esc(text[d.value_sent..end]));
++    if (d.typed or d.inferred) try s.buffer.appendSlice(s.a, text[d.value_sent..end]) else try send(s, out, try s.esc(text[d.value_sent..end]));
+     d.value_sent = end;
+ }
+ 
+@@ -219,14 +337,9 @@ fn has(text: []const u8, from: usize, at: usize, end: usize, tag: []const u8) bo
+     return lo < end and std.mem.indexOf(u8, text[lo..end], tag) != null;
+ }
+ 
+-/// The longest closer a value watches for.
+-fn longest(sp: *const tool_dsml.Spelling) usize {
+-    return @max(sp.param_close.len, @max(sp.invoke_close.len, sp.close.len));
+-}
+-
+ /// How many bytes at the end of a value could begin one of the closers it watches for.
+-fn closerTail(written: []const u8, sp: *const tool_dsml.Spelling) usize {
++fn closerTail(written: []const u8, sp: *const tool_dsml.Spelling, param_close: []const u8) usize {
+     var tail: usize = 0;
+-    for ([_][]const u8{ sp.param_close, sp.invoke_close, sp.close }) |tag| tail = @max(tail, reply_text.partialTag(written, tag));
++    for ([_][]const u8{ param_close, sp.invoke_close, sp.close }) |tag| tail = @max(tail, reply_text.partialTag(written, tag));
+     return tail;
+ }
+diff --git a/zig/src/server/tool_dsml_stream_test.zig b/zig/src/server/tool_dsml_stream_test.zig
+index 468b77be..4fdca256 100644
+--- a/zig/src/server/tool_dsml_stream_test.zig
++++ b/zig/src/server/tool_dsml_stream_test.zig
+@@ -221,14 +221,18 @@ pub fn lateBreaks(a: Allocator, sp: *const Spelling) ![]const []const u8 {
+     var out: std.ArrayList([]const u8) = .empty;
+     for ([_][]const []const u8{
+         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\" string=\"yes\">a", sp.param_close, sp.invoke_close, sp.close },
+-        &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\">a", sp.param_close, sp.invoke_close, sp.close },
++        &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\" string=>a", sp.param_close, sp.invoke_close, sp.close },
+         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "n\" string=\"false\">{oops", sp.param_close, sp.param_open, "q", q, "b", sp.param_close, sp.invoke_close, sp.close },
+         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q", q, "<tool_call><function=lookup></function></tool_call>" }, // never closed
+         &.{ first, sp.close }, // the block closed with its invoke open
+         &.{ first, other_invoke.invoke_close, sp.close }, // another spelling's invoke closer
+         &.{ first, "x", sp.param_open, "n", q, "b", sp.param_close, sp.invoke_close, sp.close }, // text between parameters
+         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q", q, "a", sp.invoke_close, "b", sp.param_close, sp.invoke_close, sp.close },
+-        &.{ sp.open, sp.invoke_open, "lookup\">", other.param_open, "q", q, "a", other.param_close, sp.invoke_close, sp.close },
++        if (sp == &spellings[2])
++            // function_calls accepts either all-spaced or all-unspaced parameters, never mixed in one block
++            &.{ first, other.param_open, "n", q, "b", other.param_close, sp.invoke_close, sp.close }
++        else
++            &.{ sp.open, sp.invoke_open, "lookup\">", other.param_open, "q", q, "a", other.param_close, sp.invoke_close, sp.close },
+         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q", q, "a", other.param_close, other_invoke.invoke_close, other.close },
+     }) |parts| try out.append(a, try std.mem.concat(a, u8, parts));
+     return out.items;
+diff --git a/zig/src/server/tool_specs.zig b/zig/src/server/tool_specs.zig
+index 15bdbe9b..062e811b 100644
+--- a/zig/src/server/tool_specs.zig
++++ b/zig/src/server/tool_specs.zig
+@@ -72,8 +72,17 @@ fn namedKind(a: Allocator, c: Value) Allocator.Error![]const u8 {
+     return "";
+ }
+ 
+-/// The tools the template offers: none for "none", only the same-namespace named one for a named tool.
++/// The tools the reply may call: none for "none", only the same-namespace named one for a named tool.
+ pub fn active(cx: *Cx, tools: ?Value, choice: ?Value) errors.Refused![]Value {
++    return select(cx, tools, choice, false);
++}
++
++/// The tools rendered into the prompt: keeps offered tools under "none" so the session prefix cache stays warm (#272).
++pub fn rendered(cx: *Cx, tools: ?Value, choice: ?Value) errors.Refused![]Value {
++    return select(cx, tools, choice, true);
++}
++
++fn select(cx: *Cx, tools: ?Value, choice: ?Value, keep_on_none: bool) errors.Refused![]Value {
+     var specs: []Value = &.{};
+     if (tools) |t| if (t != .null) {
+         if (t != .array) return cx.other("tools must be a list");
+@@ -83,7 +92,7 @@ pub fn active(cx: *Cx, tools: ?Value, choice: ?Value) errors.Refused![]Value {
+         }
+         specs = t.array;
+     };
+-    if (choiceDisables(choice)) return &.{};
++    if (choiceDisables(choice)) return if (keep_on_none) specs else &.{};
+     if (specs.len == 0) {
+         if (try choiceRequiresCall(cx.a, choice)) return cx.other("tool_choice requires a tool call, but the request offers no tools");
+         return &.{};
+diff --git a/zig/src/server/tool_stream.zig b/zig/src/server/tool_stream.zig
+index 22ff0f9b..b721b566 100644
+--- a/zig/src/server/tool_stream.zig
++++ b/zig/src/server/tool_stream.zig
+@@ -140,6 +140,13 @@ pub const Streamer = struct {
+ 
+     /// The deltas the reply's ``text`` (its whole answer so far) adds.
+     pub fn feed(s: *Streamer, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error!void {
++        if (s.state == .dsml and out.items.len < s.dsml.emitted_end) {
++            if (s.dsml.sent > 0) s.dsml.flushed = true;
++            s.dsml.output_start = out.items.len;
++        }
++        defer if (s.state == .dsml) {
++            s.dsml.emitted_end = out.items.len;
++        };
+         while (s.state != .abort) {
+             const rest = text[@min(s.pos, text.len)..];
+             switch (s.state) {
+@@ -481,9 +488,11 @@ pub const Streamer = struct {
+             .wait => return false,
+             .outside => return true,
+             .invalid => {
+-                out.items.len = s.dsml.output_start;
+-                s.index = s.dsml.index_start;
+-                s.streamed = s.dsml.streamed_start;
++                out.items.len = @min(out.items.len, s.dsml.output_start);
++                if (!s.dsml.flushed) {
++                    s.index = s.dsml.index_start;
++                    s.streamed = s.dsml.streamed_start;
++                }
+                 s.state = .abort;
+                 return false;
+             },
+diff --git a/zig/src/server/unread_test.zig b/zig/src/server/unread_test.zig
+index cdc1ad1f..7b6e618f 100644
+--- a/zig/src/server/unread_test.zig
++++ b/zig/src/server/unread_test.zig
+@@ -11,6 +11,8 @@ const TestText = @import("stream_preflight_test.zig").TestText;
+ const Script = struct {
+     unread: ?*const std.atomic.Value(u32) = null,
+     watched: bool = false,
++    mode: enum { both, queued, finished, tools, other, live } = .both,
++    pending: ?struct { sink: api.Sink, id: api.Id } = null,
+ 
+     fn engine(s: *Script) api.Engine {
+         return .{ .ctx = s, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
+@@ -24,7 +26,11 @@ const Script = struct {
+         s.watched = req.unread != null;
+         sink.event(sink.ctx, id, &.{ .prefilled = 0 });
+         sink.event(sink.ctx, id, &.{ .tokens = &.{ 'h', 'i' } });
+-        sink.event(sink.ctx, id, &.{ .tokens = &.{ ' ', 'x' } });
++        if (s.mode == .both or s.mode == .queued) sink.event(sink.ctx, id, &.{ .tokens = &.{ ' ', 'x' } });
++        if (s.mode != .both and s.mode != .finished) {
++            s.pending = .{ .sink = sink, .id = id };
++            return;
++        }
+         sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .length } });
+     }
+     fn cancel(_: *anyopaque, _: api.Id) void {}
+@@ -51,7 +57,14 @@ const Output = struct {
+ };
+ 
+ const Gone = struct {
+-    pub fn check(_: @This()) bool {
++    script: ?*Script = null,
++
++    pub fn check(g: @This()) bool {
++        // Finish after the mailbox snapshot to exercise the live path without timers.
++        if (g.script) |s| if (s.pending) |p| {
++            s.pending = null;
++            p.sink.event(p.sink.ctx, p.id, &.{ .finished = .{ .reason = .length } });
++        };
+         return false;
+     }
+ };
+@@ -74,3 +87,38 @@ test "slow readers: a streamed reply's tokens count as unread until written, and
+     _ = try chat.run(srv, &cx, .{ .id = "whole", .prompt = .{ .text = "prompt" }, .max_tokens = 4, .fields = .{ .object = try json.newObject(a) } }, null, Gone{});
+     try std.testing.expect(!script.watched);
+ }
++
++test "slow readers: only pace live native DeepSeek text, preserving tool and finished bursts" {
++    const gpa = std.testing.allocator;
++    var script: Script = .{};
++    var text: TestText = .{};
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var cx: Cx = .{ .a = a };
++    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}}]")).ok.array;
++    const setting = if (std.c.getenv("TF_SSE_PACE")) |val| std.mem.span(val) else "1";
++    const pace = std.mem.eql(u8, setting, "1");
++    for ([_]@TypeOf(script.mode){ .queued, .finished, .tools, .other, .live }) |mode| {
++        if (mode == .live and !pace and !std.mem.eql(u8, setting, "0")) continue;
++        script.mode = mode;
++        var tokenizer = text.text();
++        tokenizer.native_deepseek = mode != .other;
++        const srv = try server.Server.init(gpa, std.testing.io, script.engine(), tokenizer, .{ .served_name = "test", .model_ids = &.{"test"}, .enable_thinking = false }, null);
++        defer srv.deinit();
++        var out: Output = .{ .script = &script };
++        _ = try chat.run(srv, &cx, .{
++            .id = "streamed",
++            .prompt = .{ .text = "prompt" },
++            .max_tokens = 4,
++            .tools = if (mode == .tools) tools else &.{},
++            .fields = .{ .object = try json.newObject(a) },
++        }, .{ .ctx = &out, .call = Output.emit }, Gone{ .script = &script });
++        const expected: []const u32 = switch (mode) {
++            .both, .queued => &.{ 4, 2 },
++            .live => if (pace) &.{ 2, 2 } else &.{2},
++            .tools, .finished, .other => &.{2},
++        };
++        try std.testing.expectEqualSlices(u32, expected, out.counts[0..out.n]);
++    }
++}
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index 4bec3456..40004b88 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -477,7 +477,10 @@ pub const Store = struct {
+     const Chat = struct { leaf: u32, recency: u64 };
+ 
+     fn chatLess(_: void, a: Chat, b: Chat) bool {
+-        return a.recency < b.recency or (a.recency == b.recency and a.leaf < b.leaf);
++        // A shared prefix can give several chats the same recency. enforce
++        // visits leaves oldest first and std.mem.sort is stable, so preserve
++        // that order on a tie. A reused entry id says nothing about age.
++        return a.recency < b.recency;
+     }
+ 
+     /// A chat is live while a slot maps its leaf's first page.
+diff --git a/zig/src/sessions/store_residency_test.zig b/zig/src/sessions/store_residency_test.zig
+index 456d527b..5bd373e2 100644
+--- a/zig/src/sessions/store_residency_test.zig
++++ b/zig/src/sessions/store_residency_test.zig
+@@ -127,3 +127,33 @@ test "Residency rollback: promotion rollback respects a file evicted by a commit
+ test "Residency rollback: promotion rollback preserves a file still in the Disk registry" {
+     try run(false);
+ }
++
++test "idle chats with a hot shared prefix evict the least recently used leaf" {
++    var pool = try pm.Pool.init(a, .{ .families = &fams, .page = 4 }, 64, 1, 0);
++    defer pool.deinit();
++    var host = try ps.HostPool.init(a, &pool);
++    defer host.deinit();
++    var bounds: [4]Bound = @splat(.{});
++    var s = try sm.Store.init(a, std.testing.io, &pool, host.store(), null, .{ .chats = 1 });
++    defer s.deinit();
++    const slot = try pool.newSlot(8);
++    defer _ = slot.releaseAll() catch {};
++    var ids: [4]u32 = undefined;
++    for ([_][]const i32{ &.{1}, &.{ 1, 2 }, &.{ 1, 3 }, &.{ 1, 4 } }, 0..) |tokens, i| {
++        // Revisit the first sibling. A new request then restores the shared
++        // prefix. The next save can only keep one of the two idle siblings.
++        if (i == 3) {
++            _ = try s.restoreRam(ids[1], slot);
++            _ = try slot.releaseAll();
++            _ = try s.restoreRam(ids[0], slot);
++        }
++        try slot.ensure(tokens.len);
++        ids[i] = (try s.save(slot, bounds[i].value(), tokens, 7, 0)).?;
++        _ = try slot.releaseAll();
++    }
++    try std.testing.expectEqual(@as(u32, 2), s.resident().chats);
++    try std.testing.expectEqual(@as(usize, 0), bounds[0].released); // shared
++    try std.testing.expectEqual(@as(usize, 0), bounds[1].released); // revisited
++    try std.testing.expectEqual(@as(usize, 1), bounds[2].released); // oldest
++    try std.testing.expectEqual(@as(usize, 0), bounds[3].released); // new
++}

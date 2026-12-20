@@ -46,16 +46,30 @@ def apply_all(exl3_dir: Path) -> None:
 
     # 2b. ple.py: bypass fused Engram fast path during calibration capture so kv_proj captures its Hessian
     # NOTE: params["capture"] starts as an empty dict `{}`, which is falsy — MUST use `"capture" not in params`!
-    patch_file(
-        exl3_dir / "exllamav3" / "modules" / "ple.py",
-        "DSQ_PATCH_PLE_CAPTURE",
-        '''        if self.kv_proj is not None and not self.conv_kernel_size \\
+    ple_path = exl3_dir / "exllamav3" / "modules" / "ple.py"
+    ple_text = ple_path.read_text()
+    if "not self.conv_kernel_size and not adapted \\" in ple_text:
+        patch_file(
+            ple_path,
+            "DSQ_PATCH_PLE_CAPTURE",
+            '''        if self.kv_proj is not None and not self.conv_kernel_size and not adapted \\
                 and self.kv_proj.quant_type == "fp16" and self.kv_proj.inner.bias is None \\
                 and streams.dtype == torch.float and streams.is_contiguous():''',
-        '''        if self.kv_proj is not None and not self.conv_kernel_size and "capture" not in params \\
+            '''        if self.kv_proj is not None and not self.conv_kernel_size and not adapted and "capture" not in params \\
                 and self.kv_proj.quant_type == "fp16" and self.kv_proj.inner.bias is None \\
                 and streams.dtype == torch.float and streams.is_contiguous():  # DSQ_PATCH_PLE_CAPTURE''',
-    )
+        )
+    else:
+        patch_file(
+            ple_path,
+            "DSQ_PATCH_PLE_CAPTURE",
+            '''        if self.kv_proj is not None and not self.conv_kernel_size \\
+                and self.kv_proj.quant_type == "fp16" and self.kv_proj.inner.bias is None \\
+                and streams.dtype == torch.float and streams.is_contiguous():''',
+            '''        if self.kv_proj is not None and not self.conv_kernel_size and "capture" not in params \\
+                and self.kv_proj.quant_type == "fp16" and self.kv_proj.inner.bias is None \\
+                and streams.dtype == torch.float and streams.is_contiguous():  # DSQ_PATCH_PLE_CAPTURE''',
+        )
 
     # 3. quantize.py: guarantee FP16 svh output scales for TensorFold CUDA when EXL3_FORCE_FP16_SCALES=1
     patch_file(

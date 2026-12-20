@@ -7,7 +7,7 @@
 [![Base Model](https://img.shields.io/badge/Base-DeepSeek--V4.1--Flash--1214-1f6feb?style=flat-square)](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
 [![Quant](https://img.shields.io/badge/Quant-EXL3%20Smart--YAQA%202.86%20bpw-2da44e?style=flat-square)](https://huggingface.co/74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA)
 [![Hardware](https://img.shields.io/badge/Target-2x%20DGX%20Spark%20TP%3D2%20%7C%2096.99%20GiB-76b900?style=flat-square)](https://github.com/74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA)
-[![Engine](https://img.shields.io/badge/Engine-TensorFold%200d6f7697%20%2B%2011%20patches-f7a41d?style=flat-square)](patches/tensorfold/README.md)
+[![Engine](https://img.shields.io/badge/Engine-TensorFold%200d6f7697%20%2B%2014%20patches-f7a41d?style=flat-square)](patches/tensorfold/README.md)
 [![Stock Weights](https://img.shields.io/badge/HF%20Stock-193.98%20GiB-ffd21e?style=flat-square&logo=huggingface&logoColor=000)](https://huggingface.co/74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA)
 [![Ablit Overlay](https://img.shields.io/badge/HF%20Ablit-default%20r1__a2%20%7C%20gated-d97706?style=flat-square&logo=huggingface&logoColor=fff)](https://huggingface.co/74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-ablit)
 [![License](https://img.shields.io/badge/License-Apache--2.0-0ea5e9?style=flat-square)](LICENSE)
@@ -24,19 +24,26 @@ This repository provides three components:
 1. **Quantization recipe** — Smart-YAQA + EAQ EXL3 conversion (`2.86 bpw`
    hybrid, `96.99 GiB/Spark`, zero `2.0 bpw` layers) plus an optional isolated
    104-tensor `wo_b` abliteration overlay pipeline.
-2. **Engine patch series** — 11 self-contained patches under
+2. **Engine patch series** — 14 self-contained patches under
    [`patches/tensorfold/`](patches/tensorfold/) (Apache-2.0; see [`LICENSE`](LICENSE)
    and [`NOTICE`](NOTICE)) applied directly to vanilla
    `ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c` — including
-   native CUDA vision ported from Jay Leaton (`09`), plus concurrent streaming
-   smoothness and stability backports from MiaAI-Lab and upstream TensorFold
-   contributors (`10`–`11`) — with reproducible `sm_121` build instructions and
+   native CUDA vision ported from Jay Leaton (`09`), concurrent streaming
+   smoothness and stability backports (`10`–`11`), RoCEv2 Thread Domain /
+   extended verbs / `924 B` inline RC writes, short-context indexer skip +
+   decode L2PF `skip_ix`, top-k `MAXEPT=45`, PDL-safe coherent L2 loads (`12`),
+   DSML tool-call / `tool_choice="none"` KV prefix-cache preservation /
+   bounded `io_uring` flush (`13`), and selective `TensorFold v1.4.7`
+   `POSIX_FADV_DONTNEED` + JSON copy-drafter backports (`14`) — with
+   reproducible `sm_121` build instructions and
    [`serve/Dockerfile`](serve/Dockerfile) (bundling `libturbojpeg0` and `libwebpdecoder3`).
 3. **Two-Spark Docker serving kit** — a single unified configuration for **2x
    NVIDIA DGX Sparks** (`TP=2`, ConnectX-7 RoCEv2), supporting native CUDA
    image inputs (PNG, JPEG, WebP), concurrent Stock + `-Ablit` serving in one
-   process, and optional vanilla TensorFold GB10 DRM display carveout
-   (`TF_CUDA_CARVEOUT=1`, `+1792 MiB/Spark` via `/dev/dri/card0`).
+   process, Tier 1 memory reclaim (`TF_DSV41_ARENA=pack`, `TF_DSV41_EX_STACKS=1`,
+   `TF_DSV41_STREAM_LAZY=1`, tuned NCCL/glibc arenas), and optional vanilla
+   TensorFold GB10 DRM display carveout (`TF_CUDA_CARVEOUT=1`, `+1792 MiB/Spark`
+   via `/dev/dri/card0`).
 
 ```text
 deepseek-ai/DeepSeek-V4.1-Flash-1214 (510 GB, FP8/MXFP4, rev 8108c1f4)
@@ -44,8 +51,8 @@ deepseek-ai/DeepSeek-V4.1-Flash-1214 (510 GB, FP8/MXFP4, rev 8108c1f4)
   +--> Stage 1 (4x B200): 512K 1214 cal + Smart-YAQA H_out + L10..35 refusal bases
   |
   +--> Stage 2 (8x B200): EXL3 2.86 bpw Hybrid + selective w2 H_out + EAQ
-         -> public HF:        stock pack   @ aeb14bd8 (193.98 GiB, 96.99 GiB/Spark)
-         -> public/gated HF:  v2 wo_b grid @ 8fe7b6d2 (650.67 MiB/variant, default r1_a2)
+         -> public HF:        stock pack   @ 1b8d7f92 (193.98 GiB, 96.99 GiB/Spark)
+         -> public/gated HF:  v2 wo_b grid @ bf4b2671 (650.67 MiB/variant, default r1_a2)
 ```
 
 ---
@@ -54,8 +61,8 @@ deepseek-ai/DeepSeek-V4.1-Flash-1214 (510 GB, FP8/MXFP4, rev 8108c1f4)
 
 | Repository | Access | Pinned Revision | Payload |
 | --- | --- | --- | --- |
-| [`74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA`](https://huggingface.co/74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA) | Public | `aeb14bd8e02e...` | `193.98 GiB` (43 shards + `native-extra`) |
-| [`74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-ablit`](https://huggingface.co/74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-ablit) | Public (`gated=auto`, optional) | `8fe7b6d21c04...` | 8-variant v2 grid (`650.67 MiB` each, default `r1_a2`) |
+| [`74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA`](https://huggingface.co/74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA) | Public | `1b8d7f923964...` | `193.98 GiB` (43 shards + `native-extra`) |
+| [`74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-ablit`](https://huggingface.co/74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-ablit) | Public (`gated=auto`, optional) | `bf4b26714cb1...` | 8-variant v2 grid (`650.67 MiB` each, default `r1_a2`) |
 
 Verified EXL3 invariants: `192,499` tensors, `47,900` EXL3 trellises (`mul1`
 only, 100% FP16 `suh`/`svh`, zero packed signs), zero `2.0 bpw` routed layers
@@ -73,10 +80,10 @@ allows a single TensorFold rank pair to serve **both**
 **simultaneously** on the same port. Clients select either model ID per request
 with no swap downtime, no model reload, and no KV cache flush.
 
-- **Shared KV pool and CUDA graphs:** Both variants share one 2,097,152-token
-  paged FP8 MLA KV pool and one set of captured decode CUDA graphs. Prefix and
-  session cache entries are tagged per variant so stock and abliterated prompts
-  never cross-hit.
+- **Shared KV pool and CUDA graphs:** Both variants share one **`4,194,304`-token
+  (`4.19M` tokens)** paged FP8 MLA KV pool across **`8` simultaneous live slots**
+  and one set of captured decode CUDA graphs. Prefix and session cache entries
+  are tagged per variant so stock and abliterated prompts never cross-hit.
 - **Memory cost:** `~650 MiB/rank` total in `TP=2`, covering both resident
   `layers.10..35.attn.wo_b` weight banks (~325 MiB per variant per rank). No
   second model instance or dedicated KV pool is allocated.
@@ -118,47 +125,65 @@ Full derivation and citations live in [`recipe/abliteration_v2.md`](recipe/ablit
 
 ---
 
-## Measured Performance (2x NVIDIA DGX Sparks)
+## Measured Performance & KV Cache Headroom (2x NVIDIA DGX Sparks)
 
-All results below are 3-repetition warmed medians measured on 2x NVIDIA DGX
-Sparks (GB10 `sm_121`, 2x 128 GiB unified RAM, dual-rail 200 GbE ConnectX-7
-RoCEv2, MTU 9000, stock GPU clocks, `vm.compaction_proactiveness=0`) running the
-unified `ashhart/TensorFold @ 0d6f7697` + 11-patch engine with **both** stock and
-`-Ablit` loaded concurrently (`KV_SPLIT=0`, `EXPERT_TOPP=0.85`,
-`DEPTH_JOINT=2`, `PF_4K=0`, `PREFILL_CHUNK=2048`, `PREFILL_DECODE_ROWS=512`,
-`COPY_FIRST=1`, `PREDICTION=1`, `SPEC_NUCLEUS=1`, `TF_SSE_PACE=1`).
+All results below are warmed measurements on 2x NVIDIA DGX Sparks (GB10
+`sm_121`, 2x 128 GiB unified RAM, dual-rail 200 GbE ConnectX-7 RoCEv2, MTU
+9000, stock GPU clocks, `vm.compaction_proactiveness=0`) running the unified
+`ashhart/TensorFold @ 0d6f7697` + 14-patch engine with **both** stock
+(`96.99 GiB/rank`), `-Ablit` (`0.65 GiB/rank`), native CUDA vision (`0.97 GB`
+on rank 0), and the **`4,194,304`-token (`4.19M`) KV pool** (`TF_DSV41_SLOTS=8`,
+`KV_SPLIT=0`, `EXPERT_TOPP=0.85`, `DEPTH_JOINT=2`, `PF_4K=1`, `GM_GU2=1`,
+`PF_OVERLAP=2`, `PF_OVERLAP_SITE=1`, `INDEX_BUDGET_MIB=128`,
+`PREFILL_DECODE_ROWS=512`, `COPY_FIRST=1`, `PREDICTION=1`, `SPEC_NUCLEUS=1`,
+`TF_SSE_PACE=1`, `TF_DSV41_ARENA=pack`, `TF_DSV41_EX_STACKS=1`,
+`TF_DSV41_STREAM_LAZY=1`, `TF_DSV41_SHORT_IDX_SKIP=1`, `TF_DSV41_L2PF_SKIP_IX=1`,
+`TF_CUDA_CARVEOUT=1`) all resident simultaneously.
 
-### Concurrent Decode (Prose, `max_tokens=400`, `T=0.7`, `top_p=1.0`, `top_k=20`, thinking on)
+### Memory & KV Cache Capacity
 
-| Concurrency | Aggregate (`tok/s`) | Per-Slot (`tok/s`) | Round Latency (`ms/rnd`) | Accepted / Proposed (`tok/rnd`) |
+| Configuration (2x DGX Spark, TP=2) | Shared KV Pool (`1,790 B/tok`) | KV RAM / Carveout | Post-Boot `MemAvailable` (r0 / r1) |
+| --- | ---: | --- | ---: |
+| **Default (`SLOTS=8`, Stock + `-Ablit` + Vision)** | **`4,194,304` tok (`4.19M`)** | `5.34 GiB` RAM + `1.66 GiB` carveout | **`6.86 GiB`** / **`8.35 GiB`** |
+| Compact (`SLOTS=4`, Stock + `-Ablit` + Vision) | `2,097,152` tok (`2.10M`) | `1.97 GiB` RAM + `1.53 GiB` carveout | **`10.11 GiB`** / **`12.17 GiB`** |
+| Max Safe Headroom (Stock + `-Ablit` + Vision) | **`~5.5M` tok** (`4096`-aligned) | keeps `2.0 GiB` hard + `2.0 GiB` dip floor | `~4.0 GiB` / `~5.5 GiB` |
+| Max Safe Headroom (Stock text-only) | **`~6.5M` tok** (`4096`-aligned) | frees `0.65 GiB` ablit + `0.97 GB` vision | `~4.0 GiB` / `~5.5 GiB` |
+
+### Concurrent Decode up to `C=8` (`TF_DSV41_SLOTS=8`, 3-Rep Warmed Medians)
+
+| Concurrency | Prose (`T=0.7, top_k=20`, thinking on, 400 tok) | Per-Slot Prose (`tok/s`) | Greedy (`T=0`, thinking off, 256 tok) | Nucleus (`T=1.0, top_p=0.95`, thinking on) |
 | ---: | ---: | ---: | ---: | ---: |
-| `C=1` | **68.22** *(peak 69.27)* | 68.22 | 36.0 | 1.45 / 2.66 |
-| `C=2` | **90.85** | 46.22 | 43.6 | 1.01 / 1.85 |
-| `C=3` | **107.94** | 37.77 | 50.6 | 0.90 / 1.50 |
-| `C=4` | **121.32** *(peak 122.98)* | 31.86 | 57.7 | 0.83 / 1.39 |
+| `C=1` | **55.39** *(peak 57.32)* | 58.19 | **63.19** *(peak 65.07)* | **74.8** *(effort=none)* |
+| `C=2` | **76.96** *(peak 80.04)* | 41.20 | **92.90** *(peak 97.84)* | — |
+| `C=3` | **93.53** *(peak 94.88)* | 36.02 | — | — |
+| `C=4` | **106.34** *(peak 108.37, 0 gaps >500ms)* | 29.82 | **125.19** *(peak 125.61)* | **98.85–113.12** *(0 gaps >500ms)* |
+| `C=6` | **120.71** *(peak 121.95, 0 gaps >500ms)* | 23.40 | — | — |
+| **`C=8`** | **127.89** *(peak 128.04)* | 18.22 | **154.85** *(peak **157.54**)* | **121.88** *(478ms max gap, **0** >500ms)* |
 
-### Greedy, Code, and `prediction` Decode
+### Code Generation and OpenAI `prediction` (`C=1`)
 
 | Workload | Settings | Concurrency | Median (`tok/s`) |
 | --- | --- | ---: | ---: |
-| General decode (`bench.py`) | `T=0`, thinking off, 256 tok | `C=1` | **51.31** |
-| Multi-stream (`bench.py`) | `T=0`, thinking off, 256 tok | `C=2` | **79.22** |
-| Multi-stream (`bench.py`) | `T=0`, thinking off, 256 tok | `C=4` | **118.24** *(peak 124.6)* |
-| Rust SPSC code generation | `T=0` / `T=0.7, top_p=0.95` | `C=1` | **95.2** / **93.6** |
-| OpenAI `prediction` edit | `T=0`, `COPY_FIRST=1` | `C=1` | **210.1** |
+| Rust SPSC code generation | `T=0` / `T=0.7, top_p=0.95` | `C=1` | **106.67** *(peak 122.03)* / **90.04** |
+| OpenAI `prediction` edit | `T=0`, `COPY_FIRST=1` | `C=1` | **219.94** |
 
-### Uncached Prefill (`cached=0`, `T=0`, thinking off, `PREFILL_CHUNK=2048`)
+### Uncached Prefill Ladder `2K -> 512K` (`cached=0`, `T=0`, `PF_4K=1 + GM_GU2=1 + PF_OVERLAP=2 + INDEX_BUDGET=128`)
 
-Overhead-adjusted rate subtracts the median 16-token calibration TTFT
-(`224.5 ms`); raw rate is `prompt_tokens / TTFT`.
+Sustained 4K-chunked prefill peaks at **`2,834 tok/s`** over the first `90K`
+tokens (`2,413 MiB` transient workspace allocated in `36 ms` and released at
+prompt end). Overhead-adjusted rate subtracts the `159 ms` calibration TTFT.
 
-| Context | TTFT (`s`) | Overhead-Adjusted (`tok/s`) | Raw (`tok/s`) |
-| ---: | ---: | ---: | ---: |
-| `2K` (`2,059` tok) | `0.962` | **2,791** | 2,140 |
-| `4K` (`4,107` tok) | `1.791` | **2,621** | 2,293 |
-| `8K` (`8,203` tok) | `3.211` | **2,746** | 2,554 |
-| `16K` (`16,395` tok) | `6.089` | **2,796** | 2,692 |
-| `32K` (`32,779` tok) | `11.900` | **2,808** | 2,755 |
+| Context | Prompt Tokens | TTFT (`s`) | Overhead-Adjusted (`tok/s`) | Raw (`tok/s`) | Post-Prefill Decode (`tok/s`) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| `2K` | `1,989` | `1.060` | **2,191** | 1,877 | 55.2 |
+| `4K` | `4,042` | `1.899` | **2,314** | 2,128 | 59.3 |
+| `8K` | `8,175` | `3.785` | **2,250** | 2,160 | 59.4 |
+| `16K` | `16,248` | `6.528` | **2,549** | 2,489 | 67.1 |
+| `32K` | `32,725` | `12.724` | **2,603** | 2,572 | 56.7 |
+| `64K` | `65,555` | `24.171` | **2,729** | 2,712 | 60.5 |
+| `128K` | `131,125` | `49.138` | **2,677** | 2,669 | 72.0 |
+| `256K` | `262,048` | `102.893` | **2,551** | 2,547 | 68.4 |
+| **`512K`** | **`524,056`** | **`231.316`** | **2,267** | **2,266** | **68.2** |
 
 ### Verification Gates
 
@@ -172,19 +197,13 @@ Overhead-adjusted rate subtracts the median 16-token calibration TTFT
   (`r1_a2`), covering 1920x1080 full-screen alignment, 1080x180 crops, offset
   detection, and digit OCR across direct and tool-result image attachment modes,
   plus live native JPEG (`libturbojpeg`) and WebP (`libwebpdecoder`) decoding.
-- **Concurrent streaming smoothness & display carveout:** Live `C=4` streaming
-  (`T=0.7, top_p=0.95`, thinking on, `1,200` tokens across 4 concurrent streams)
-  delivered **`107.5 tok/s`** aggregate with **`336 ms` worst inter-chunk gap
-  and `0` gaps `>500 ms`**, verified alongside concurrent mixed Stock + `-Ablit`
-  streams with mid-stream `2K` prefill and Anthropic `/v1/messages` thinking
-  without `budget_tokens`. Vanilla TensorFold GB10 DRM display carveout
-  (`TF_CUDA_CARVEOUT=1`, `1,792 MiB/Spark`, placing `1,564 MiB` of each rank's
-  `3,580 MiB` KV pool into unused display memory) verified on both Sparks.
-- **Host test suite:** All 8 TensorFold DeepSeek host test targets (`1,174`
-  tests) plus `test-roce-multi-host` (`99`), `test-tp-suite-host`, and
-  `test-tool-parse-host` (`132`) pass on ARM64, including `io_uring` CQ-overflow,
-  `vision_plan` multi-segment `planRuns` (`w.mpos64`), CED mHC await, bounded
-  program-cache, RoCE fail-fast, and `/v1/models` tests.
+- **Concurrent streaming smoothness, memory headroom & prefix caching (14-patch live):**
+  - Live `C=1` nucleus (`T=1.0, top_p=0.95, effort=none`): **`74.8 tok/s`** (`TTFT 206 ms`, max gap `43 ms`).
+  - Live `C=4` prose (`T=0.7, top_k=20`, thinking on, `1,600` tokens): **`121.84 tok/s`** (`117.69 tok/s` rep 2, `357–365 ms` worst gap, **`0` gaps `>500 ms`**); `C=4` nucleus (`T=1.0, top_p=0.95`, thinking on, `1,400` tokens): **`113.12 tok/s`** (`+13.3%` over the 11-patch baseline, `359 ms` worst gap, **`0` gaps `>500 ms`**).
+  - Live RoCEv2 extended verbs / Thread Domain (`ext-verbs/TD inline<=924B` on both `mlx5_0` & `mlx5_2`), short-context indexer skip (`dsv41_iota_vis`), and L2PF `skip_ix=true (8 tables)` verified at boot.
+  - Live `tool_choice="none"` KV prefix-cache preservation (patch `13` / `0114`): **`3,888 / 3,932` tokens cached (`98.9%` hit)** with `tool_calls=None`, alongside Anthropic `/v1/messages` thinking without `budget_tokens` and mixed Stock + `-Ablit` mid-stream `2K` prefill.
+  - Live post-boot `MemAvailable` with Tier 1 memory reclaim (`TF_DSV41_ARENA=pack`, `EX_STACKS=1` saving `0.55 GiB/rank`, `STREAM_LAZY=1`, tuned NCCL/glibc arenas, `POSIX_FADV_DONTNEED`) + vanilla GB10 DRM display carveout (`1,792 MiB/Spark`, placing `1,564 MiB` of each rank's `3,580 MiB` KV pool in display memory): **`10.11 GiB`** on rank 0 (`+4.53 GiB` over 11-patch baseline) and **`12.17 GiB`** on rank 1 (`+4.32 GiB`), with Stock, `-Ablit`, and native CUDA vision all resident simultaneously.
+- **Host test suite:** All 10 TensorFold DeepSeek host test targets (`test-dsv41-cuda-host` `716/716`, `test-dsv41-env-host`, `test-dsv41-serve-host`, `test-kernel-symbols-host`, `test-dsv41-shared`, `test-dsv41-draft`, `test-dsv41-assets-host`, `test-dsv41-token-map`, `test-roce-multi-host` `100/100`, and `test-tool-parse-host` `132/132`) pass on ARM64 with zero failures, including `dsv41_iota_vis` / `MAXEPT=45` resource contracts, `l2pf_skip_ix`, RoCE extended verbs ABI, DSML parser edge cases, and JSON copy-drafter line-number stripping.
 
 ---
 
@@ -307,7 +326,7 @@ patches/
   apply_exllamav3_patches.py    Idempotent 10-hunk patcher for turboderp-org/exllamav3
   tensorfold/
     README.md                   Build instructions against vanilla ashhart/TensorFold @ 0d6f7697
-    01..11-*.patch              Self-contained 11-patch TensorFold series (CUDA vision + v1.4/v1.4.1)
+    01..14-*.patch              Self-contained 14-patch TensorFold series (CUDA vision, RoCE TD/inline, v1.4–v1.5.2, v1.4.7)
 recipe/
   default_2.86bpw.yaml          Reference 2.86 bpw Hybrid EXL3 bitrate map
   measured_1214_sensitivity.json Measured per-layer routed Fisher traces (L0..L39)
@@ -335,9 +354,9 @@ Acknowledgments:
 
 - **[DeepSeek](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)** (MIT): base checkpoint, native DSpark block-diffusion drafter, `encoding/encoding.py`, and FP8 Engram tables.
 - **[turboderp](https://github.com/turboderp-org/exllamav3)** (MIT): ExLlamaV3, EXL3 `mul1` trellis format, YAQA two-sided LDLQ, and EAQ MoE calibration.
-- **[Ash Hart (ashhart)](https://github.com/ashhart/TensorFold) & TensorFold contributors** (Apache-2.0): native Zig (`0.17.0`) `dsv41-serve` inference engine, CUDA kernels, ConnectX-7 RoCEv2 transport, GB10 DRM display carveout, OpenAI/Anthropic server, and upstream fixes (`#9460`, `#8461`, `#8507`; `npushkarev`, Maciej Kowalik / `koniaik`, `laidick`).
+- **[Ash Hart (ashhart)](https://github.com/ashhart/TensorFold) & TensorFold contributors** (Apache-2.0): native Zig (`0.17.0`) `dsv41-serve` inference engine, CUDA kernels, ConnectX-7 RoCEv2 transport, GB10 DRM display carveout, OpenAI/Anthropic server, `v1.4.7` `POSIX_FADV_DONTNEED` / JSON copy-drafter fixes (`a666566b`, `d974d36f`), and upstream fixes (`#9460`, `#8461`, `#8507`; `@npushkarev`, `@lxman`, Maciej Kowalik / `koniaik`, `laidick`).
 - **[Jay Leaton (jayleaton)](https://github.com/jayleaton/deepseek-v41-tensorfold-spark)** (Apache-2.0): native CUDA BF16 vision tower, 3x3 aligner, cuBLASLt/cuBLAS wrapper, and vision CUDA kernels ported in `09-cuda-vision-tower.patch`.
-- **[MiaAI-Lab](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)** (Apache-2.0): concurrent streaming smoothness (adaptive prefill chunking, admission fairness, `TCP_NODELAY`, bounded SSE pacer) and `v1.4.1` stability fixes (CED deferred mHC await, bounded host program caches, RoCE/API backports) ported in `10-concurrent-streaming-smoothness.patch` and `11-stability-mhc-cache-roce-and-tools.patch`.
+- **[MiaAI-Lab](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) & `pico-dgx-ds4` contributors** (Apache-2.0): concurrent streaming smoothness (`v1.4`), stability fixes (`v1.4.1`), RoCEv2 Thread Domain / extended verbs / `924 B` inline writes, short-context indexer skip, decode L2PF `skip_ix`, CUDA top-k `MAXEPT=45`, PDL-safe L2 loads, DSML/prefix-cache/Engram hardening, and NCCL/glibc/arena memory-reclaim tuning (`v1.4.5`–`v1.5.2`) ported in patches `10`–`13`.
 - **[drowzeys](https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated)**: prior art for isolating abliterated `wo_b` overlays into a separate gated repository with Responsible Use access controls.
 - **Paper authors**: A. Tseng, Z. Sun, Q. Sun, D. Hou, J. Chee, V. Kuleshov, C. De Sa; E. Frantar, S. Ashkboos, T. Hoefler, D. Alistarh; J. Lang, Z. Guo, S. Huang; A. Arditi et al.; G. Oliaro et al.
 

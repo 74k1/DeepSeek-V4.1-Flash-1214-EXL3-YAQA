@@ -37,7 +37,7 @@ class TestLocalPipeline(unittest.TestCase):
     def test_tensorfold_patch_series_present_and_numbered(self):
         pdir = ROOT / "patches" / "tensorfold"
         patches = sorted(pdir.glob("[0-9][0-9]-*.patch"))
-        self.assertEqual(len(patches), 11, f"Expected 11 numbered TensorFold patches, found {[p.name for p in patches]}")
+        self.assertEqual(len(patches), 14, f"Expected 14 numbered TensorFold patches, found {[p.name for p in patches]}")
         for idx, p in enumerate(patches, start=1):
             self.assertTrue(p.name.startswith(f"{idx:02d}-"), f"Unexpected patch prefix: {p.name}")
             text = p.read_text()
@@ -194,22 +194,42 @@ class TestLocalPipeline(unittest.TestCase):
             "TF_RANK_SECRET_FILE=/run/secrets/rank-secret",
             "TF_DSV41_KV_SPLIT=0",
             "TF_DSV41_DEPTH_JOINT=2",
-            "TF_DSV41_PF_4K=0",
-            "TF_DSV41_PREFILL_CHUNK=2048",
+            "TF_DSV41_PF_4K=1",
+            "TF_DSV41_PF_4K_MEMORY_OK=1",
+            "TF_DSV41_GM_GU2=1",
+            "TF_DSV41_PREFILL_CHUNK=4096",
+            "TF_DSV41_PF_OVERLAP=2",
+            "TF_DSV41_PF_OVERLAP_SITE=1",
+            "TF_DSV41_INDEX_BUDGET_MIB=128",
             "TF_DSV41_PREFILL_DECODE_ROWS=512",
-            "TF_DSV41_PROGRAMS_MAX=1024",
+            "TF_DSV41_GRAPHS_MAX=24",
+            "TF_DSV41_PROGRAMS_MAX=64",
+            "TF_DSV41_ARENA=pack",
+            "TF_DSV41_EX_STACKS=1",
+            "TF_DSV41_STREAM_LAZY=1",
+            "TF_DSV41_SHORT_IDX_SKIP=1",
+            "TF_DSV41_L2PF_SKIP_IX=1",
+            "TF_DSV41_PF_WS_FLOOR_GIB=2.5",
+            "TF_DSV41_GRAPH_FLOOR_GIB=3.5",
+            "NCCL_MAX_NCHANNELS=4",
+            "NCCL_BUFFSIZE=2097152",
+            "NCCL_PROTO=Simple",
+            "MALLOC_ARENA_MAX=2",
+            "MALLOC_MMAP_THRESHOLD_=131072",
+            "MALLOC_TRIM_THRESHOLD_=131072",
             "TF_SSE_PACE=1",
             "TF_DSV41_COPY_FIRST=1",
             "TF_DSV41_PREDICTION=1",
             "TF_DSV41_SPEC_NUCLEUS=1",
             "TF_DSV41_IMAGES=native",
             "TF_DSV41_BIAS_VL=1",
-            "TF_DSV41_POOL_TOKENS=2097152",
+            "TF_DSV41_SLOTS=8",
+            "TF_DSV41_POOL_TOKENS=4194304",
             "TF_DSV41_CALIB_DIR=/state/calib-zig-clean",
             "stack=67108864",
         ):
             self.assertIn(flag, tokens, f"missing {flag}")
-        for substr in ("seccomp-io-uring.json", "--top-p 0.95", "--reasoning-effort high", "--vision", "--vision-max-images 16", "tf-dsv41 follow"):
+        for substr in ("seccomp-io-uring.json", "--max-tokens 262144", "--top-p 0.95", "--reasoning-effort high", "--vision", "--vision-max-images 16", "tf-dsv41 follow"):
             self.assertIn(substr, combined, f"missing {substr}")
         self.assertNotIn("TENSORFOLD_REPO=", combined)
         for single in ("TF_TP_RANK=", "TF_TP_MASTER=", "TF_TP_ROCE_HCA=", "TF_COMM_BACKEND="):
@@ -218,7 +238,7 @@ class TestLocalPipeline(unittest.TestCase):
         # Off-grid POOL_TOKENS (not a multiple of 4096) must be rejected when GRAPHS=1
         with tempfile.TemporaryDirectory() as td:
             bad = Path(td) / "bad.env"
-            bad.write_text(env_path.read_text().replace("2097152", "2100000"))
+            bad.write_text(env_path.read_text().replace("TF_DSV41_POOL_TOKENS=4194304", "TF_DSV41_POOL_TOKENS=4200000"))
             r_bad = subprocess.run(
                 ["bash", str(run_rank), "0", "--dry-run"],
                 env={**base_env, "CONFIG": str(bad)},

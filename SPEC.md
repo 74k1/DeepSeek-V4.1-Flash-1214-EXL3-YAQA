@@ -2,7 +2,7 @@
 
 Document:    DSQ-1214-SPEC
 Target:      deepseek-ai/DeepSeek-V4.1-Flash-1214
-Runtime:     ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c + patches/tensorfold/01..11
+Runtime:     ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c + patches/tensorfold/01..14
 Hardware:    2x NVIDIA DGX Spark (GB10, sm_121, 128 GiB unified RAM each, CX-7 RoCEv2)
 
 ------------------------------------------------------------------------
@@ -30,8 +30,8 @@ weights, Hessians, or Engram tables.
   +----------------------------------------------------------------------------+
   |  Published Hugging Face Artifacts                                          |
   |                                                                            |
-  |  [A] 74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA          @ aeb14bd8 (public)  |
-  |  [B] 74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-ablit    @ 8fe7b6d2 (gated)   |
+  |  [A] 74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA          @ 1b8d7f92 (public)  |
+  |  [B] 74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-ablit    @ bf4b2671 (gated)   |
   |  [S] User-owned HF staging repo (created during reproduction runs only)    |
   +------------------------------------+---------------------------------------+
                                        |
@@ -86,9 +86,11 @@ Total EXL3 pack on disk:          193.98 GiB  (96.99 GiB resident per Spark)
 Concurrent -Ablit wo_b banks:     ~650 MiB/rank (both variants resident simultaneously)
 Verified tensors / trellises:     192,499 tensors / 47,900 trellises (0 packed signs)
 Effective body bitrate:           2.86 bpw    (zero 2.0-bit layers)
-KV pool headroom (4096-aligned):  2,097,152 tokens (512 x 4096) across 4 slots;
-                                  KV_SPLIT=0 replicated FP8 MLA KV uses 3.50 GiB/rank
-                                  (4 KV source layers [2,8,14,20], 1,790 B/tok)
+KV pool headroom (4096-aligned):  4,194,304 tokens (1024 x 4096 = 4.19M) across 8 slots;
+                                  KV_SPLIT=0 replicated FP8 MLA KV uses 6.99 GiB/rank
+                                  (4 KV source layers [2,8,14,20], 1,790 B/tok; 1.66 GiB
+                                  in GB10 DRM carveout + 5.34 GiB unified RAM; leaves
+                                  6.86 GiB r0 / 8.35 GiB r1 MemAvailable post-boot)
 
 ------------------------------------------------------------------------
 3. Smart-YAQA + EAQ Formulation & Literature Basis
@@ -183,7 +185,7 @@ device pointers without flushing KV or reloading weights from disk.
 
 One engine and one serving profile (`serve/env.spark.example`) target
 vanilla `ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c`
-with our 11 self-contained patches in `patches/tensorfold/` (Apache-2.0;
+with our 14 self-contained patches in `patches/tensorfold/` (Apache-2.0;
 see `LICENSE` and `NOTICE`):
 
   - 01: 4 KiB O_DIRECT Engram alignment + Knuth Alg-R zero-tombstone LRU.
@@ -207,23 +209,59 @@ see `LICENSE` and `NOTICE`):
         (`TF_SSE_PACE=1`, <=35 ms hold), ported from MiaAI-Lab (`v1.4`).
   - 11: Stability & API fixes: CED prefill deferred mHC stream join
         (`moe.awaitCoefs`), bounded host program caches
-        (`TF_DSV41_PROGRAMS_MAX=1024`), RoCE boot agreement verdict + bounded
+        (`TF_DSV41_PROGRAMS_MAX=64`), RoCE boot agreement verdict + bounded
         send-ring `reapWait` + supervisor failure propagation, Anthropic
         `thinking.type="enabled"` default budget, and withholding unparseable
         cut tool calls on `max_tokens`, ported from MiaAI-Lab (`v1.4.1`) and
         upstream TensorFold contributors (`#9460`, `#8461`, `#8507`).
+  - 12: Lossless speed & PDL safety: RoCEv2 Thread Domain (`ibv_alloc_td`),
+        extended verbs (`ibv_create_qp_ex`/`ibv_wr_*`), `924 B` inline RC
+        writes with fail-closed teardown & bounded `ENOMEM` retry (`0111`),
+        short-context indexer skip (`dsv41_iota_vis`, `512`/`1024` sub-buckets,
+        `TF_DSV41_SHORT_IDX_SKIP=1`) + decode site `.x` L2PF `skip_ix`
+        (`TF_DSV41_L2PF_SKIP_IX=1`, `0050`/`0112`), CUDA index top-k
+        `MAXEPT` `31 -> 45` (`184,320` keys, `0109`), and coherent PDL-safe
+        `tf_common::ld_evict_last32` in `dense3.cu`/`x3ld.cu` (`0110`),
+        ported from MiaAI-Lab (`v1.4.5`–`v1.5.0`) and `pico-dgx-ds4`.
+  - 13: Stability, tool calling & prefix caching: `shared_reprobe` trim guard
+        (`0075`), resumed `N-1` Engram open (`0094`), bounded 30s `io_uring`
+        `flushSq` (`0113`), SSE pacer live text/tool boundaries (`0097`),
+        `prediction` capability reporting (`0098`), idle LRU recency (`0105`),
+        DSML malformed/unspaced/nested/cut-opener hardening (`0100`/`0108`/`0116`),
+        `tool_choice="none"` prompt/KV prefix preservation (`0114`), and
+        `deliverReady` before joiners' `runFinals` (`0117`), ported from
+        MiaAI-Lab (`v1.4.5`–`v1.5.2`) and `@lxman`.
+  - 14: Selective `ashhart/TensorFold v1.4.7` backports: Linux
+        `POSIX_FADV_DONTNEED` shard page-cache eviction (`a666566b`) and JSON
+        shadow copy-drafter consecutive tool line-number stripping
+        (`d974d36f`, `@npushkarev`).
 
 Frozen runtime settings:
-  - `TF_DSV41_KV_SPLIT=0`, `TF_DSV41_POOL_TOKENS=2097152` (4096-aligned),
-    `TF_DSV41_EXPERT_TOPP=0.85`, `TF_DSV41_DEPTH_JOINT=2`,
-    `TF_DSV41_CALIB_DIR=/state/calib-zig-clean`, `TF_DSV41_SPEC_NUCLEUS=1`.
+  - `TF_DSV41_KV_SPLIT=0`, `TF_DSV41_POOL_TOKENS=4194304` (4096-aligned,
+    `4.19M` tokens across `TF_DSV41_SLOTS=8`), `TF_DSV41_EXPERT_TOPP=0.85`,
+    `TF_DSV41_DEPTH_JOINT=2`, `TF_DSV41_CALIB_DIR=/state/calib-zig-clean`,
+    `TF_DSV41_SPEC_NUCLEUS=1`, `--max-tokens 262144`.
+  - `TF_DSV41_ARENA=pack`, `TF_DSV41_EX_STACKS=1` (`0.55 GiB/rank` saved),
+    `TF_DSV41_STREAM_LAZY=1` (`256 MiB/rank` saved),
+    `TF_DSV41_SHORT_IDX_SKIP=1`, `TF_DSV41_L2PF_SKIP_IX=1`,
+    `TF_DSV41_PF_WS_FLOOR_GIB=2.5`, `TF_DSV41_GRAPH_FLOOR_GIB=3.5`,
+    `TF_DSV41_GRAPHS_MAX=24`, `TF_DSV41_PROGRAMS_MAX=64`.
+  - `NCCL_MAX_NCHANNELS=4`, `NCCL_BUFFSIZE=2097152`, `NCCL_PROTO=Simple`,
+    `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072`,
+    `MALLOC_TRIM_THRESHOLD_=131072` (combined with `ARENA=pack` + `EX_STACKS` +
+    `CARVEOUT`, supports a `4.19M`-token KV pool + 8 slots while leaving
+    `6.86 GiB` r0 / `8.35 GiB` r1 post-boot `MemAvailable`, or `10.11 GiB` /
+    `12.17 GiB` at `2.10M` KV).
   - `TF_DSV41_IMAGES=native`, `TF_DSV41_BIAS_VL=1`, `--vision`
     (`--vision-max-images 16`, `--vision-image-tokens 4096`,
     `--vision-image-cache-mib 512`) with `libturbojpeg0` + `libwebpdecoder3`.
-  - `TF_DSV41_PF_4K=0`, `TF_DSV41_PREFILL_CHUNK=2048`,
-    `TF_DSV41_PREFILL_ROWS=2048`, `TF_DSV41_PREFILL_DECODE_ROWS=512`,
-    `TF_DSV41_PROGRAMS_MAX=1024`, `TF_SSE_PACE=1` (avoids per-prompt 2.2 GiB
-    cuMemAlloc compaction stalls and active-decoder stalls on GB10).
+  - `TF_DSV41_PF_4K=1`, `TF_DSV41_PF_4K_MEMORY_OK=1`, `TF_DSV41_GM_GU2=1`,
+    `TF_DSV41_PREFILL_CHUNK=4096`, `TF_DSV41_PREFILL_ROWS=4096`,
+    `TF_DSV41_PF_OVERLAP=2`, `TF_DSV41_PF_OVERLAP_SITE=1`,
+    `TF_DSV41_INDEX_BUDGET_MIB=128`, `TF_DSV41_PREFILL_DECODE_ROWS=512`,
+    `TF_SSE_PACE=1` (sustained `2,834 tok/s` 4K prefill with `2,413 MiB`
+    transient workspace released at prompt end; automatically steps down to
+    512-row chunks whenever decoders are active).
   - Optional vanilla TensorFold GB10 DRM display carveout
     (`TF_CUDA_CARVEOUT=1`, `TF_CUDA_CARVEOUT_MIB=1792`, `/dev/dri/card0` on
     headless Sparks with `nvidia_drm modeset=1`): +1792 MiB/Spark for KV pool.

@@ -14,7 +14,7 @@
 #        docker compose -f serve/docker-compose.yml --env-file serve/spark.env --profile rank0 up -d
 
 x-tensorfold-common: &tf-common
-  image: "${IMAGE:-deepseek-1214-tensorfold:0d6f7697-p11}"
+  image: "${IMAGE:-deepseek-1214-tensorfold:0d6f7697-p14}"
   init: true
   restart: unless-stopped
   network_mode: host
@@ -79,13 +79,13 @@ services:
       - --port
       - "${PORT:-8888}"
       - --parallel
-      - "${TF_DSV41_SLOTS:-4}"
+      - "${TF_DSV41_SLOTS:-8}"
       - --context
       - "${TF_DSV41_CONTEXT:-1048576}"
       - --name
       - "${MODEL_NAME:-DeepSeek-V4.1-Flash-1214}"
       - --max-tokens
-      - "${MAX_TOKENS:-32768}"
+      - "${MAX_TOKENS:-262144}"
       - --top-p
       - "${TOP_P:-0.95}"
       - --reasoning-effort

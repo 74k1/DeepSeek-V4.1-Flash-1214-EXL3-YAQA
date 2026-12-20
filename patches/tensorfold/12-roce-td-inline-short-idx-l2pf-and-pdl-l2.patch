@@ -1,0 +1,1536 @@
+Subject: [PATCH 12] RoCE extended verbs/TD/inline, short-context indexer skip, decode L2PF skip_ix, top-k MAXEPT=45, and PDL-safe L2 loads
+
+License: Apache-2.0 (see LICENSE and NOTICE).
+Ports strictly lossless performance and PDL coherence fixes onto vanilla
+ashhart/TensorFold @ 0d6f7697 (after patches 01..11):
+
+  - RoCE Thread Domain, extended verbs & 924B inline RC writes (0111):
+    uses rdma-core extended verbs (ibv_alloc_td, ibv_alloc_parent_domain,
+    ibv_create_cq_ex, ibv_create_qp_ex, ibv_wr_*) to eliminate per-QP/CQ mutex
+    contention on the dedicated poller thread and negotiate inline RC writes up
+    to 924 B (with fallback ladder 912/768/512/256/16 and TF_TP_ROCE_EXT_VERBS=0
+    escape hatch), plus single-thread proxy abort ownership and fail-closed
+    teardown. Ported from MiaAI-Lab v1.5.0 / pico-dgx-ds4.
+  - Short-context indexer skip & decode site .x L2PF skip_ix (0050 + 0112):
+    skips indexer scoring/top-k via dsv41_iota_vis when end <= ratio * index_topk
+    (TF_DSV41_SHORT_IDX_SKIP=1, default on) with 512/1024 context sub-buckets,
+    and adds dedicated s.L{d}.pf.x.noix L2PF tables (TF_DSV41_L2PF_SKIP_IX=1) so
+    short-context decode warms wq_b directly instead of unused ix_wq_b.
+    Ported from MiaAI-Lab v1.5.0 / pico-dgx-ds4.
+  - CUDA index top-k MAXEPT 31 -> 45 (0109):
+    raises single-pass CUDA top-k ceiling from 126,976 to 184,320 keys on sm_121.
+    Ported from MiaAI-Lab v1.4.5.
+  - PDL-safe coherent L2 activation loads (0110):
+    adds coherent tf_common::ld_evict_last32 (no .nc, with "memory" clobber) and
+    switches dense3.cu::load_a and x3ld.cu::ldg_pair from ld_nc_evict_last32 to
+    ld_evict_last32 for PDL coherence safety. Ported from MiaAI-Lab v1.4.5.
+
+Upstream & community credits: MiaAI-Lab (DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks),
+pico-dgx-ds4 contributors, and Ash Hart (ashhart/TensorFold).
+
+diff --git a/zig/kernels/cuda/common/cp_async.cuh b/zig/kernels/cuda/common/cp_async.cuh
+index adef699f..2c3fb31a 100644
+--- a/zig/kernels/cuda/common/cp_async.cuh
++++ b/zig/kernels/cuda/common/cp_async.cuh
+@@ -122,6 +122,19 @@ __device__ __forceinline__ uint32_t ld_nc_evict_last32(const void* p) {
+ #endif
+ }
+ 
++// Coherent L2-hint load for activations written by a producer before a PDL wait (no .nc: stays coherent).
++__device__ __forceinline__ uint32_t ld_evict_last32(const void* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint64_t pol;
++    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol));
++    uint32_t r;
++    asm volatile("ld.global.L2::cache_hint.u32 %0, [%1], %2;\n" : "=r"(r) : "l"(p), "l"(pol) : "memory");
++    return r;
++#else
++    return *reinterpret_cast<const uint32_t*>(p);
++#endif
++}
++
+ #endif
+ 
+ } // namespace tf_common
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index ad589080..947b103e 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -400,4 +400,23 @@ __global__ void __launch_bounds__(VS_NT) vs_choose_kernel(const float* __restric
+     out[r] = (long long)(0xFFFFFFFFull - (keys[best] & 0xFFFFFFFFull));
+ }
+ 
++// Short-context exact visible-prefix selection (0050):
++// For end <= ratio * K, every visible compressed key [0, nvis) fits in K without scoring or top-k.
++// grid = (rows, 1, 1), block = (256, 1, 1).
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_iota_vis(int* __restrict__ sel, int* __restrict__ cnt,
++               const long long* __restrict__ pos64, int rows, int K, int ratio) {
++    const int r = blockIdx.x;
++    if (r >= rows) return;
++    const int tid = threadIdx.x;
++    const long long q = pos64[r];
++    int nvis = (q >= 0 && ratio > 0) ? (int)((q + 1LL) / (long long)ratio) : 0;
++    if (nvis > K) nvis = K;
++    int* row = sel + (long long)r * K;
++    for (int j = tid; j < K; j += blockDim.x) {
++        row[j] = (j < nvis) ? j : -1;
++    }
++    if (tid == 0) cnt[r] = nvis;
++}
++
+ }  // namespace dsv41_glue
+diff --git a/zig/kernels/cuda/deepseek_v41/topk_cuda.cu b/zig/kernels/cuda/deepseek_v41/topk_cuda.cu
+index f633f78e..0fbbe62f 100644
+--- a/zig/kernels/cuda/deepseek_v41/topk_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/topk_cuda.cu
+@@ -16,7 +16,7 @@
+ namespace dsv41_topk {
+ namespace cg = cooperative_groups;
+ 
+-constexpr int NT = 512, NW = NT / 32, MAXCL = 8, MAXEPT = 31;
++constexpr int NT = 512, NW = NT / 32, MAXCL = 8, MAXEPT = 45;  // 184,320 keys at MAXCL (odd ept); dynamic 92,160 B + static 3,232 B <= 101,376 B
+ constexpr unsigned FULL = 0xffffffffu;
+ 
+ struct Job {
+diff --git a/zig/kernels/cuda/exl3_block/dense3.cu b/zig/kernels/cuda/exl3_block/dense3.cu
+index 62c100dc..3945fa4b 100644
+--- a/zig/kernels/cuda/exl3_block/dense3.cu
++++ b/zig/kernels/cuda/exl3_block/dense3.cu
+@@ -84,10 +84,11 @@ __device__ __forceinline__ void discard_l2_128(const void* p) {
+ }
+ 
+ __device__ __forceinline__ void load_a(const half* x0, const half* x1, int kt, int t, uint32_t (&a)[4]) {
+-    a[0] = tf_common::ld_nc_evict_last32(x0 + kt * 16 + 2 * t);
+-    a[1] = tf_common::ld_nc_evict_last32(x1 + kt * 16 + 2 * t);
+-    a[2] = tf_common::ld_nc_evict_last32(x0 + kt * 16 + 2 * t + 8);
+-    a[3] = tf_common::ld_nc_evict_last32(x1 + kt * 16 + 2 * t + 8);
++    // Coherent L2-hint loads required under PDL: xh was written by the primary seg_rot_in_kernel before griddepcontrol.wait.
++    a[0] = tf_common::ld_evict_last32(x0 + kt * 16 + 2 * t);
++    a[1] = tf_common::ld_evict_last32(x1 + kt * 16 + 2 * t);
++    a[2] = tf_common::ld_evict_last32(x0 + kt * 16 + 2 * t + 8);
++    a[3] = tf_common::ld_evict_last32(x1 + kt * 16 + 2 * t + 8);
+ }
+ 
+ // x3seg's seg_linear_kernel with the lanes layout's loads, the rest verbatim; needs per_warp % group_steps(K2) == 0
+diff --git a/zig/kernels/cuda/exl3_block/x3ld.cu b/zig/kernels/cuda/exl3_block/x3ld.cu
+index 075a2a21..f42c119a 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld.cu
+@@ -26,7 +26,7 @@ __device__ __forceinline__ uint4 ldg_v4(const uint32_t* p) { return tf_common::l
+ // load_pair's value (ok ? *(const uint32_t*)x : 0), the load pinned where it stands
+ __device__ __forceinline__ uint32_t ldg_pair(const half* x, bool ok) {
+     uint32_t v = 0u;
+-    if (ok) v = tf_common::ld_nc_evict_last32(x);
++    if (ok) v = tf_common::ld_evict_last32(x);
+     return v;
+ }
+ 
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index 8575bf26..9d21ae45 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -106,8 +106,8 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi20EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi20EEEvNS_4ArgsE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 88, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi20EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi20EEEvNS_4ArgsE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 88, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi20EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi20EEEvNS_4ArgsE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 88, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_topk _ZN10dsv41_topk11topk_kernelENS_4ArgsE", .image = "dsv41_topk", .symbol = "_ZN10dsv41_topk11topk_kernelENS_4ArgsE", .threads = 512, .dynamic = 63488, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 64, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_topk_b _ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .image = "dsv41_topk_b", .symbol = "_ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .threads = 512, .dynamic = 63488, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 72, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_topk _ZN10dsv41_topk11topk_kernelENS_4ArgsE", .image = "dsv41_topk", .symbol = "_ZN10dsv41_topk11topk_kernelENS_4ArgsE", .threads = 512, .dynamic = 92160, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 64, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_topk_b _ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .image = "dsv41_topk_b", .symbol = "_ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .threads = 512, .dynamic = 92160, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 72, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc _ZN9dsv41_mhc15boundary_kernelILb1ELi2ELb1ELb0ELb0ELb0EEEvNS_4ArgsE", .image = "dsv41_mhc", .symbol = "_ZN9dsv41_mhc15boundary_kernelILb1ELi2ELb1ELb0ELb0ELb0EEEvNS_4ArgsE", .threads = 128, .dynamic = 2048, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 113, .static = 20496, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc _ZN9dsv41_mhc15boundary_kernelILb1ELi2ELb1ELb0ELb1ELb0EEEvNS_4ArgsE", .image = "dsv41_mhc", .symbol = "_ZN9dsv41_mhc15boundary_kernelILb1ELi2ELb1ELb0ELb1ELb0EEEvNS_4ArgsE", .threads = 128, .dynamic = 2048, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 125, .static = 21392, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc _ZN9dsv41_mhc15boundary_kernelILb0ELi1ELb1ELb0ELb0ELb0EEEvNS_4ArgsE", .image = "dsv41_mhc", .symbol = "_ZN9dsv41_mhc15boundary_kernelILb0ELi1ELb1ELb0ELb0ELb0EEEvNS_4ArgsE", .threads = 128, .dynamic = 2048, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 80, .static = 20496, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+@@ -269,6 +269,7 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_glue _ZN10dsv41_glue21ds_accept_rows_kernelEPKxS1_S1_iPx", .image = "dsv41_glue", .symbol = "_ZN10dsv41_glue21ds_accept_rows_kernelEPKxS1_S1_iPx", .threads = 32, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 20, .static = 0, .bound = 32 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_glue _ZN10dsv41_glue20ds_stage_rows_kernelEPKxS1_iPxPiiiiiiiiiii", .image = "dsv41_glue", .symbol = "_ZN10dsv41_glue20ds_stage_rows_kernelEPKxS1_iPxPiiiiiiiiiii", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_glue _ZN10dsv41_glue16vs_choose_kernelEPKfiiiiyxidddPx", .image = "dsv41_glue", .symbol = "_ZN10dsv41_glue16vs_choose_kernelEPKfiiiiyxidddPx", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 60, .static = 24576, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_iota_vis", .image = "dsv41_glue", .symbol = "dsv41_iota_vis", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 16, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfglue _ZN12dsv41_pfglue20top_positions_kernelEPKxxiiPi", .image = "dsv41_pfglue", .symbol = "_ZN12dsv41_pfglue20top_positions_kernelEPKxxiiPi", .threads = 1024, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 46, .static = 9244, .bound = 1024 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfglue _ZN12dsv41_pfglue16cand_keys_kernelEPKixiiiPi", .image = "dsv41_pfglue", .symbol = "_ZN12dsv41_pfglue16cand_keys_kernelEPKixiiiPi", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_pfglue _ZN12dsv41_pfglue13counts_kernelEPKiiPKxiiPi", .image = "dsv41_pfglue", .symbol = "_ZN12dsv41_pfglue13counts_kernelEPKiiPKxiiPi", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/fabric/tp/roce.zig b/zig/src/fabric/tp/roce.zig
+index e6cd9421..044af15f 100644
+--- a/zig/src/fabric/tp/roce.zig
++++ b/zig/src/fabric/tp/roce.zig
+@@ -139,6 +139,7 @@ pub const Roce = struct {
+     // the proxy thread
+     thread: ?std.Thread = null,
+     running: std.atomic.Value(bool) = .init(false),
++    proxy_alive: std.atomic.Value(bool) = .init(false),
+     last_seq: u32 = 0,
+     err_buf: [160]u8 = undefined,
+     err_len: usize = 0,
+@@ -186,8 +187,14 @@ pub const Roce = struct {
+                 return error.RoceUnavailable;
+             }
+         }
++        if (r.wire == .verbs) r.wire.verbs.abort_flag = &r.aborted;
+         r.running.store(true, .release);
+-        r.thread = try std.Thread.spawn(.{}, proxyLoop, .{r});
++        r.proxy_alive.store(true, .release);
++        r.thread = std.Thread.spawn(.{}, proxyLoop, .{r}) catch |err| {
++            r.proxy_alive.store(false, .release);
++            r.running.store(false, .release);
++            return err;
++        };
+         try b.agree("proxy", "RoCE proxy start");
+         return r;
+     }
+@@ -358,10 +365,14 @@ pub const Roce = struct {
+ 
+     /// The proxy loop: spin on the doorbell, post each new sequence (at most two pending), reap while idle, then nap.
+     fn proxyLoop(r: *Roce) void {
++        defer r.proxy_alive.store(false, .release);
+         if (r.cpu) |cpu| pin(cpu);
+         var idle: u64 = 0;
+-        while (r.running.load(.monotonic)) {
+-            if (r.word(w_abort).load(.monotonic) != 0) return;
++        while (r.running.load(.acquire)) {
++            if (r.aborted.load(.acquire) or r.word(w_abort).load(.acquire) != 0) {
++                r.halt();
++                return;
++            }
+             const seq = r.word(w_seq).load(.acquire);
+             if (seq == r.last_seq) {
+                 idle += 1;
+@@ -455,10 +466,11 @@ pub const Roce = struct {
+     }
+ 
+     /// Ends this rank's waits and the proxy (the peer learns through the fate channel and aborts its own).
++    /// When the proxy thread owns thread-domain QPs/CQs, it performs `halt()` on exit to preserve single-thread ownership.
+     pub fn abort(r: *Roce) void {
+         r.aborted.store(true, .release);
+         r.word(w_abort).store(1, .release);
+-        r.halt();
++        if (!r.proxy_alive.load(.acquire)) r.halt();
+     }
+ 
+     pub fn check(r: *Roce) Error!void {
+diff --git a/zig/src/fabric/tp/roce_verbs.zig b/zig/src/fabric/tp/roce_verbs.zig
+index e0f71886..db01c589 100644
+--- a/zig/src/fabric/tp/roce_verbs.zig
++++ b/zig/src/fabric/tp/roce_verbs.zig
+@@ -88,9 +88,14 @@ pub const Record = extern struct {
+ const Hca = struct {
+     ctx: *abi.Context,
+     pd: *abi.Pd,
++    td: ?*abi.Td = null,
++    parent: ?*abi.Pd = null,
+     mr: *abi.Mr,
+     cq: *abi.Cq,
+     qp: *abi.Qp,
++    ex: ?*abi.QpEx = null,
++    max_inline: u32 = flag_bytes,
++    poisoned: bool = false,
+     gid_index: u8,
+     gid: [16]u8,
+     mtu: u32,
+@@ -105,6 +110,37 @@ const Hca = struct {
+     done: std.atomic.Value(u64) = .init(0),
+ };
+ 
++const QueueSet = struct {
++    td: ?*abi.Td = null,
++    parent: ?*abi.Pd = null,
++    cq: ?*abi.Cq = null,
++    qp: ?*abi.Qp = null,
++    ex: ?*abi.QpEx = null,
++    max_inline: u32 = flag_bytes,
++};
++
++fn extVerbsEnabled() bool {
++    const raw = std.c.getenv("TF_TP_ROCE_EXT_VERBS") orelse return true;
++    const s = std.mem.trim(u8, std.mem.span(raw), " \t");
++    if (s.len == 0) return true;
++    return !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
++}
++
++fn requestedInlineLimit() u32 {
++    const default_limit: u32 = 924;
++    const raw = std.c.getenv("TF_TP_ROCE_INLINE") orelse return default_limit;
++    const s = std.mem.trim(u8, std.mem.span(raw), " \t");
++    if (s.len == 0) return default_limit;
++    const parsed = std.fmt.parseInt(i64, s, 10) catch return default_limit;
++    if (parsed <= 0) return 256;
++    return @intCast(@max(@as(i64, flag_bytes), @min(parsed, 65536)));
++}
++
++fn isEnomem(rc: c_int) bool {
++    const nomem: c_int = @intFromEnum(std.posix.E.NOMEM);
++    return rc == nomem or rc == -nomem;
++}
++
+ /// Parses `name[:gid],name[:gid]` (TF_TP_ROCE_HCA).
+ pub fn parseSpecs(text: []const u8, out: *[max_hcas]HcaSpec) !usize {
+     var n: usize = 0;
+@@ -204,6 +240,8 @@ pub const VerbsWire = struct {
+     /// Completions `quiesce` reaped, and those of them flushed (not sent: the QP was in error).
+     reaped: u64 = 0,
+     flushed: u64 = 0,
++    /// Optional abort flag checked during bounded ENOMEM post retries so proxy exits promptly.
++    abort_flag: ?*const std.atomic.Value(bool) = null,
+ 
+     /// Opens the HCAs, registers `region` on each and creates the queue pairs (INIT); `record` then goes to the peer.
+     pub fn open(specs: []const HcaSpec, region: []u8, layout: struct { send: usize, recv: usize, flags: usize, slot: usize }, traffic_class: u8) !VerbsWire {
+@@ -238,33 +276,172 @@ pub const VerbsWire = struct {
+             return error.VerbsFailed;
+         };
+         errdefer _ = api.ibv_dereg_mr(mr);
+-        const cq = api.ibv_create_cq(ctx, send_depth, null, null, 0) orelse return error.VerbsFailed;
+-        errdefer _ = api.ibv_destroy_cq(cq);
+-        var init: abi.QpInitAttr = .{ .send_cq = cq, .recv_cq = cq, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 16 }, .qp_type = abi.qpt_rc };
+-        const qp = api.ibv_create_qp(pd, &init) orelse return error.VerbsFailed;
+-        errdefer _ = api.ibv_destroy_qp(qp);
+-        if (!inlineFits(init.cap)) {
+-            log.warn("tp roce: {s}'s QP sends {d} B inline, the flag post needs {d}; refusing to start", .{ name, init.cap.max_inline_data, flag_bytes });
+-            return error.VerbsFailed;
+-        }
++        var qs = try w.openQueues(ctx, pd, name);
++        errdefer _ = w.closeQueues(ctx, &qs);
++        const cq = qs.cq.?;
++        const qp = qs.qp.?;
+         var a: abi.QpAttr = .{ .qp_state = abi.qps_init, .port_num = 1, .qp_access_flags = abi.access_remote_write };
+         if (api.ibv_modify_qp(qp, &a, abi.mask.state | abi.mask.pkey_index | abi.mask.port | abi.mask.access_flags) != 0) return error.VerbsFailed;
+-        w.hcas[w.n_hca] = .{ .ctx = ctx, .pd = pd, .mr = mr, .cq = cq, .qp = qp, .gid_index = gi, .gid = gid.raw, .mtu = @intCast(port.active_mtu), .lid = port.lid };
++        w.hcas[w.n_hca] = .{
++            .ctx = ctx,
++            .pd = pd,
++            .td = qs.td,
++            .parent = qs.parent,
++            .mr = mr,
++            .cq = cq,
++            .qp = qp,
++            .ex = qs.ex,
++            .max_inline = qs.max_inline,
++            .gid_index = gi,
++            .gid = gid.raw,
++            .mtu = @intCast(port.active_mtu),
++            .lid = port.lid,
++        };
+         w.n_hca += 1;
+-        log.info("[tensorfold] tp roce: {s} GID {d} ({d}.{d}.{d}.{d}), MTU enum {d}", .{ name, gi, gid.raw[12], gid.raw[13], gid.raw[14], gid.raw[15], port.active_mtu });
++        log.info("[tensorfold] tp roce: {s} GID {d} ({d}.{d}.{d}.{d}), MTU enum {d}, {s} inline<={d}B", .{
++            name,
++            gi,
++            gid.raw[12],
++            gid.raw[13],
++            gid.raw[14],
++            gid.raw[15],
++            port.active_mtu,
++            if (qs.ex != null) "ext-verbs/TD" else "legacy-verbs",
++            qs.max_inline,
++        });
++    }
++
++    /// Destroys QP/CQ/parent-domain/thread-domain in strict reverse dependency order.
++    /// Stops immediately on any failure, leaving the failed handle and all parent objects intact.
++    fn closeQueues(w: *VerbsWire, ctx: *abi.Context, qs: *QueueSet) bool {
++        const api = w.v.api;
++        if (qs.qp) |qp| {
++            if (api.ibv_destroy_qp(qp) != 0) return false;
++            qs.qp = null;
++            qs.ex = null;
++        }
++        if (qs.cq) |cq| {
++            if (api.ibv_destroy_cq(cq) != 0) return false;
++            qs.cq = null;
++        }
++        if (qs.parent) |parent| {
++            if (api.ibv_dealloc_pd(parent) != 0) return false;
++            qs.parent = null;
++        }
++        if (qs.td) |td| {
++            if (w.v.deallocTd(ctx, td) != 0) return false;
++            qs.td = null;
++        }
++        return true;
++    }
++
++    fn tryExtendedQueues(w: *VerbsWire, ctx: *abi.Context, pd: *abi.Pd, limit: u32, qs: *QueueSet) bool {
++        var ta: abi.TdInitAttr = .{};
++        qs.td = w.v.allocTd(ctx, &ta) orelse return false;
++        var pa: abi.ParentDomainInitAttr = .{ .pd = pd, .td = qs.td };
++        qs.parent = w.v.allocParentDomain(ctx, &pa) orelse return false;
++        var ca: abi.CqInitAttrEx = .{
++            .cqe = send_depth,
++            .comp_mask = abi.cq_init_attr_mask_pd,
++            .parent_domain = qs.parent,
++        };
++        qs.cq = w.v.createCqEx(ctx, &ca) orelse return false;
++        const sizes = [_]u32{ limit, 912, 768, 512, 256, 16 };
++        var prev: u32 = 0;
++        for (sizes) |size| {
++            if (size > limit or size < flag_bytes or size == prev) continue;
++            prev = size;
++            var qa: abi.QpInitAttrEx = .{
++                .send_cq = qs.cq.?,
++                .recv_cq = qs.cq.?,
++                .cap = .{ .max_send_wr = send_depth, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = size },
++                .qp_type = abi.qpt_rc,
++                .comp_mask = abi.qp_init_attr_pd | abi.qp_init_attr_send_ops_flags,
++                .pd = qs.parent,
++                .send_ops_flags = abi.qp_ex_with_rdma_write,
++            };
++            const qp = w.v.createQpEx(ctx, &qa) orelse continue;
++            const ex = w.v.qpToQpEx(qp) orelse {
++                qs.qp = qp;
++                return false;
++            };
++            const negotiated = @min(limit, qa.cap.max_inline_data);
++            if (negotiated < flag_bytes) {
++                qs.qp = qp;
++                return false;
++            }
++            qs.qp = qp;
++            qs.ex = ex;
++            qs.max_inline = negotiated;
++            return true;
++        }
++        return false;
++    }
++
++    fn openQueues(w: *VerbsWire, ctx: *abi.Context, pd: *abi.Pd, name: []const u8) !QueueSet {
++        const limit = requestedInlineLimit();
++        if (extVerbsEnabled()) {
++            var qs: QueueSet = .{};
++            if (w.tryExtendedQueues(ctx, pd, limit, &qs)) return qs;
++            // Fail closed on teardown errors before falling back to legacy queues.
++            if (!w.closeQueues(ctx, &qs)) {
++                log.warn("tp roce: {s} failed closing extended verbs queues before fallback", .{name});
++                return error.VerbsFailed;
++            }
++        }
++        const api = w.v.api;
++        var qs: QueueSet = .{};
++        errdefer _ = w.closeQueues(ctx, &qs);
++        qs.cq = api.ibv_create_cq(ctx, send_depth, null, null, 0) orelse return error.VerbsFailed;
++        const legacy_sizes = [_]u32{ @min(limit, 256), 16 };
++        var prev: u32 = 0;
++        for (legacy_sizes) |size| {
++            if (size < flag_bytes or size == prev) continue;
++            prev = size;
++            var init: abi.QpInitAttr = .{
++                .send_cq = qs.cq.?,
++                .recv_cq = qs.cq.?,
++                .cap = .{ .max_send_wr = send_depth, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = size },
++                .qp_type = abi.qpt_rc,
++            };
++            if (api.ibv_create_qp(pd, &init)) |qp| {
++                if (!inlineFits(init.cap)) {
++                    qs.qp = qp;
++                    log.warn("tp roce: {s}'s QP sends {d} B inline, the flag post needs {d}; refusing to start", .{ name, init.cap.max_inline_data, flag_bytes });
++                    return error.VerbsFailed;
++                }
++                qs.qp = qp;
++                qs.max_inline = @min(limit, init.cap.max_inline_data);
++                return qs;
++            }
++        }
++        return error.VerbsFailed;
+     }
+ 
+     pub fn close(w: *VerbsWire) void {
+         const api = w.v.api;
+-        for (w.hcas[0..w.n_hca]) |h| {
+-            _ = api.ibv_destroy_qp(h.qp);
+-            _ = api.ibv_destroy_cq(h.cq);
+-            _ = api.ibv_dereg_mr(h.mr);
+-            _ = api.ibv_dealloc_pd(h.pd);
++        var all_clean = true;
++        for (w.hcas[0..w.n_hca], 0..) |h, idx| {
++            var qs: QueueSet = .{ .td = h.td, .parent = h.parent, .cq = h.cq, .qp = h.qp, .ex = h.ex };
++            if (!w.closeQueues(h.ctx, &qs)) {
++                log.warn("tp roce: HCA {d} queue teardown failed; retaining MR/PD/context until exit", .{idx});
++                all_clean = false;
++                continue;
++            }
++            if (api.ibv_dereg_mr(h.mr) != 0) {
++                log.warn("tp roce: HCA {d} ibv_dereg_mr failed; retaining PD/context until exit", .{idx});
++                all_clean = false;
++                continue;
++            }
++            if (api.ibv_dealloc_pd(h.pd) != 0) {
++                log.warn("tp roce: HCA {d} ibv_dealloc_pd failed; retaining context until exit", .{idx});
++                all_clean = false;
++                continue;
++            }
+             _ = api.ibv_close_device(h.ctx);
+         }
+         w.n_hca = 0;
+-        w.v.close();
++        if (all_clean) w.v.close();
+     }
+ 
+     /// The region and each HCA's keys, this side's and the peer's (a protection error is checked against them).
+@@ -387,13 +564,7 @@ pub const VerbsWire = struct {
+         for (w.hcas[0..w.n_hca], plan[0..w.n_hca], 0..) |*h, s, i| {
+             // Small writes can fill one send ring well below the byte cap.
+             while (h.outstanding >= ring_len) try w.reapWait();
+-            var flag_sge: abi.Sge = .{ .addr = @intFromPtr(&seq_copy), .length = 4, .lkey = 0 };
+-            var flag_wr: abi.SendWr = .{ .wr_id = seq, .sg_list = @ptrCast(&flag_sge), .num_sge = 1, .opcode = abi.wr_rdma_write, .send_flags = abi.send_signaled | abi.send_inline, .remote_addr = w.peer_region + s.flag, .rkey = w.peer_rkey[i] };
+-            var data_sge: abi.Sge = .{ .addr = @intFromPtr(w.region.ptr) + s.local, .length = s.len, .lkey = h.mr.lkey };
+-            var data_wr: abi.SendWr = .{ .wr_id = seq, .next = &flag_wr, .sg_list = @ptrCast(&data_sge), .num_sge = 1, .opcode = abi.wr_rdma_write, .send_flags = 0, .remote_addr = w.peer_region + s.remote, .rkey = w.peer_rkey[i] };
+-            var bad: ?*abi.SendWr = null;
+-            const first: *abi.SendWr = if (s.len > 0) &data_wr else &flag_wr;
+-            if (h.ctx.ops.post_send(h.qp, first, &bad) != 0) return error.PostFailed;
++            try w.postStripe(h, i, s, seq, &seq_copy);
+             h.ring[(h.head + h.outstanding) % ring_len] = s.len;
+             h.outstanding += 1;
+             h.inflight += s.len;
+@@ -403,6 +574,97 @@ pub const VerbsWire = struct {
+         w.posted += 1;
+     }
+ 
++    fn aborted(w: *const VerbsWire) bool {
++        return if (w.abort_flag) |f| f.load(.acquire) else false;
++    }
++
++    fn postStripe(w: *VerbsWire, h: *Hca, i: usize, s: guard.Stripe, seq: u32, seq_copy: *u32) !void {
++        if (h.poisoned or w.aborted()) return error.PostFailed;
++        const use_inline = s.len > 0 and s.len <= h.max_inline;
++        const t0 = sock.nowNs();
++        if (h.ex) |ex| {
++            while (true) {
++                if (w.aborted()) return error.PostFailed;
++                ex.wr_start(ex);
++                if (s.len > 0) {
++                    ex.wr_id = seq;
++                    ex.wr_flags = if (use_inline) abi.send_inline else 0;
++                    ex.wr_rdma_write(ex, w.peer_rkey[i], w.peer_region + s.remote);
++                    if (use_inline) {
++                        ex.wr_set_inline_data(ex, @ptrCast(w.region.ptr + s.local), s.len);
++                    } else {
++                        ex.wr_set_sge(ex, h.mr.lkey, @intFromPtr(w.region.ptr) + s.local, s.len);
++                    }
++                }
++                ex.wr_id = seq;
++                ex.wr_flags = abi.send_signaled | abi.send_inline;
++                ex.wr_rdma_write(ex, w.peer_rkey[i], w.peer_region + s.flag);
++                ex.wr_set_inline_data(ex, @ptrCast(seq_copy), flag_bytes);
++                const rc = ex.wr_complete(ex);
++                if (rc == 0) return;
++                if (!isEnomem(rc) or w.aborted() or sock.nowNs() - t0 >= w.wait_ns) {
++                    h.poisoned = true;
++                    return error.PostFailed;
++                }
++                try w.reap();
++                std.atomic.spinLoopHint();
++            }
++        }
++        var flag_sge: abi.Sge = .{ .addr = @intFromPtr(seq_copy), .length = flag_bytes, .lkey = 0 };
++        var flag_wr: abi.SendWr = .{ .wr_id = seq, .sg_list = @ptrCast(&flag_sge), .num_sge = 1, .opcode = abi.wr_rdma_write, .send_flags = abi.send_signaled | abi.send_inline, .remote_addr = w.peer_region + s.flag, .rkey = w.peer_rkey[i] };
++        var data_sge: abi.Sge = .{ .addr = @intFromPtr(w.region.ptr) + s.local, .length = s.len, .lkey = if (use_inline) 0 else h.mr.lkey };
++        var data_wr: abi.SendWr = .{ .wr_id = seq, .next = &flag_wr, .sg_list = @ptrCast(&data_sge), .num_sge = 1, .opcode = abi.wr_rdma_write, .send_flags = if (use_inline) abi.send_inline else 0, .remote_addr = w.peer_region + s.remote, .rkey = w.peer_rkey[i] };
++        var next_wr: *abi.SendWr = if (s.len > 0) &data_wr else &flag_wr;
++        var prefix_accepted = false;
++        while (true) {
++            if (w.aborted()) {
++                h.poisoned = true;
++                if (prefix_accepted) {
++                    h.ring[(h.head + h.outstanding) % ring_len] = s.len;
++                    h.outstanding += 1;
++                    h.inflight += s.len;
++                    _ = h.posts.fetchAdd(1, .release);
++                }
++                return error.PostFailed;
++            }
++            var bad: ?*abi.SendWr = null;
++            const rc = h.ctx.ops.post_send(h.qp, next_wr, &bad);
++            if (rc == 0) return;
++            // Validate bad_wr explicitly: if the unsignaled data WR was accepted, resume only from flag_wr.
++            const b = bad orelse {
++                h.poisoned = true;
++                return error.PostFailed;
++            };
++            if (b != &data_wr and b != &flag_wr) {
++                h.poisoned = true;
++                return error.PostFailed;
++            }
++            if (s.len > 0 and next_wr == &data_wr and b == &flag_wr) prefix_accepted = true;
++            next_wr = b;
++            if (!isEnomem(rc) or w.aborted() or sock.nowNs() - t0 >= w.wait_ns) {
++                h.poisoned = true;
++                if (prefix_accepted) {
++                    h.ring[(h.head + h.outstanding) % ring_len] = s.len;
++                    h.outstanding += 1;
++                    h.inflight += s.len;
++                    _ = h.posts.fetchAdd(1, .release);
++                }
++                return error.PostFailed;
++            }
++            w.reap() catch |err| {
++                h.poisoned = true;
++                if (prefix_accepted) {
++                    h.ring[(h.head + h.outstanding) % ring_len] = s.len;
++                    h.outstanding += 1;
++                    h.inflight += s.len;
++                    _ = h.posts.fetchAdd(1, .release);
++                }
++                return err;
++            };
++            std.atomic.spinLoopHint();
++        }
++    }
++
+     /// This rank's layout; the MR covers `region` exactly and the peer's record matched it at connect.
+     pub fn regionLayout(w: *const VerbsWire) guard.Layout {
+         return .{ .send = w.send_off, .recv = w.recv_off, .flags = w.flag_off, .slot = w.slot_bytes, .len = w.region.len };
+@@ -482,3 +744,12 @@ test "HCA lists parse and subnets pair the functions" {
+     b.region_len = 4096;
+     try std.testing.expectError(error.BadRecord, VerbsWire.pairing(a, b));
+ }
++
++test "extended verbs helpers: ENOMEM detection handles positive and negative errno" {
++    const nomem: c_int = @intFromEnum(std.posix.E.NOMEM);
++    try std.testing.expect(isEnomem(nomem));
++    try std.testing.expect(isEnomem(-nomem));
++    try std.testing.expect(!isEnomem(0));
++    try std.testing.expect(!isEnomem(@intFromEnum(std.posix.E.INVAL)));
++    try std.testing.expect(requestedInlineLimit() >= flag_bytes);
++}
+diff --git a/zig/src/fabric/verbs.zig b/zig/src/fabric/verbs.zig
+index 784645ba..e2218627 100644
+--- a/zig/src/fabric/verbs.zig
++++ b/zig/src/fabric/verbs.zig
+@@ -53,6 +53,12 @@ const GidEx = *const fn (ctx: Ctx, port: u32, index: u32, entry: *abi.GidEntry,
+ const InOrder = *const fn (qp: *abi.Qp, op: c_int, flags: u32) callconv(.c) c_int;
+ /// ibv_query_qp: the QP's state as the device holds it (not every library exports it; used only when present).
+ pub const QueryQp = *const fn (qp: *abi.Qp, attr: *abi.QpAttr, mask: c_int, init: *abi.QpInitAttr) callconv(.c) c_int;
++pub const QpToQpEx = *const fn (qp: *abi.Qp) callconv(.c) ?*abi.QpEx;
++const AllocTdFn = *const fn (ctx: Ctx, attr: *abi.TdInitAttr) callconv(.c) ?*abi.Td;
++const DeallocTdFn = *const fn (td: *abi.Td) callconv(.c) c_int;
++const AllocParentDomainFn = *const fn (ctx: Ctx, attr: *abi.ParentDomainInitAttr) callconv(.c) ?*abi.Pd;
++const CreateCqExFn = *const fn (ctx: Ctx, attr: *abi.CqInitAttrEx) callconv(.c) ?*abi.CqEx;
++const CreateQpExFn = *const fn (ctx: Ctx, attr: *abi.QpInitAttrEx) callconv(.c) ?*abi.Qp;
+ 
+ pub const Verbs = struct {
+     lib: platform.DynLib,
+@@ -60,6 +66,7 @@ pub const Verbs = struct {
+     gid_ex: ?GidEx = null,
+     in_order: ?InOrder = null,
+     query_qp: ?QueryQp = null,
++    qp_to_qp_ex: ?QpToQpEx = null,
+ 
+     pub fn open(path: ?[:0]const u8) Error!Verbs {
+         var lib = platform.DynLib.openZ((path orelse default_path).ptr) catch return platform.optional_libraries.unavailable(.verbs);
+@@ -73,9 +80,41 @@ pub const Verbs = struct {
+         v.gid_ex = v.lib.lookup(GidEx, "_ibv_query_gid_ex");
+         v.in_order = v.lib.lookup(InOrder, "ibv_query_qp_data_in_order");
+         v.query_qp = v.lib.lookup(QueryQp, "ibv_query_qp");
++        v.qp_to_qp_ex = v.lib.lookup(QpToQpEx, "ibv_qp_to_qp_ex");
+         return v;
+     }
+ 
++    pub fn allocTd(_: *const Verbs, ctx: Ctx, attr: *abi.TdInitAttr) ?*abi.Td {
++        const f = abi.verbsCtxOp(AllocTdFn, ctx, abi.ctx_off.alloc_td) orelse return null;
++        return f(ctx, attr);
++    }
++
++    pub fn deallocTd(_: *const Verbs, ctx: Ctx, td: *abi.Td) c_int {
++        const f = abi.verbsCtxOp(DeallocTdFn, ctx, abi.ctx_off.dealloc_td) orelse return -1;
++        return f(td);
++    }
++
++    pub fn allocParentDomain(_: *const Verbs, ctx: Ctx, attr: *abi.ParentDomainInitAttr) ?*abi.Pd {
++        const f = abi.verbsCtxOp(AllocParentDomainFn, ctx, abi.ctx_off.alloc_parent_domain) orelse return null;
++        return f(ctx, attr);
++    }
++
++    pub fn createCqEx(_: *const Verbs, ctx: Ctx, attr: *abi.CqInitAttrEx) ?*abi.Cq {
++        const f = abi.verbsCtxOp(CreateCqExFn, ctx, abi.ctx_off.create_cq_ex) orelse return null;
++        const cq_ex = f(ctx, attr) orelse return null;
++        return @ptrCast(cq_ex);
++    }
++
++    pub fn createQpEx(_: *const Verbs, ctx: Ctx, attr: *abi.QpInitAttrEx) ?*abi.Qp {
++        const f = abi.verbsCtxOp(CreateQpExFn, ctx, abi.ctx_off.create_qp_ex) orelse return null;
++        return f(ctx, attr);
++    }
++
++    pub fn qpToQpEx(v: *const Verbs, qp: *abi.Qp) ?*abi.QpEx {
++        const f = v.qp_to_qp_ex orelse return null;
++        return f(qp);
++    }
++
+     pub fn close(v: *Verbs) void {
+         v.lib.close();
+     }
+diff --git a/zig/src/fabric/verbs_abi.zig b/zig/src/fabric/verbs_abi.zig
+index add7b8a7..a4ecd701 100644
+--- a/zig/src/fabric/verbs_abi.zig
++++ b/zig/src/fabric/verbs_abi.zig
+@@ -225,6 +225,125 @@ pub const Wc = extern struct {
+ 
+ pub const GidEntry = extern struct { gid: Gid, gid_index: u32, port_num: u32, gid_type: u32, ndev_ifindex: u32 };
+ 
++/// Thread domain handle for single-threaded QP/CQ ownership (rdma-core extended verbs).
++pub const Td = opaque {};
++pub const TdInitAttr = extern struct { comp_mask: u32 = 0 };
++
++pub const ParentDomainInitAttr = extern struct {
++    pd: *Pd,
++    td: ?*Td = null,
++    comp_mask: u32 = 0,
++    alloc: ?*const anyopaque = null,
++    free: ?*const anyopaque = null,
++    pd_context: ?*anyopaque = null,
++};
++
++pub const CqInitAttrEx = extern struct {
++    cqe: u32,
++    cq_context: ?*anyopaque = null,
++    channel: ?*anyopaque = null,
++    comp_vector: u32 = 0,
++    wc_flags: u64 = 0,
++    comp_mask: u32 = 0,
++    flags: u32 = 0,
++    parent_domain: ?*Pd = null,
++};
++
++/// Prefix of struct ibv_cq_ex matches struct ibv_cq (ibv_cq_ex_to_cq casts at offset 0).
++pub const CqEx = extern struct {
++    context: *Context,
++    channel: ?*anyopaque,
++    cq_context: ?*anyopaque,
++    handle: u32,
++    cqe: c_int,
++    mutex: platform.c.pthread_mutex_t,
++    cond: platform.c.pthread_cond_t,
++    comp_events_completed: u32,
++    async_events_completed: u32,
++};
++
++pub const RxHashConf = extern struct {
++    rx_hash_function: u8 = 0,
++    rx_hash_key_len: u8 = 0,
++    rx_hash_key: ?[*]u8 = null,
++    rx_hash_fields_mask: u64 = 0,
++};
++
++pub const QpInitAttrEx = extern struct {
++    qp_context: ?*anyopaque = null,
++    send_cq: *Cq,
++    recv_cq: *Cq,
++    srq: ?*anyopaque = null,
++    cap: QpCap,
++    qp_type: c_int,
++    sq_sig_all: c_int = 0,
++    comp_mask: u32 = 0,
++    pd: ?*Pd = null,
++    xrcd: ?*anyopaque = null,
++    create_flags: u32 = 0,
++    max_tso_header: u16 = 0,
++    rwq_ind_tbl: ?*anyopaque = null,
++    rx_hash_conf: RxHashConf = .{},
++    source_qpn: u32 = 0,
++    send_ops_flags: u64 = 0,
++};
++
++pub const QpEx = extern struct {
++    qp_base: Qp,
++    comp_mask: u64,
++    wr_id: u64,
++    wr_flags: c_uint,
++    wr_atomic_cmp_swp: ?*const anyopaque,
++    wr_atomic_fetch_add: ?*const anyopaque,
++    wr_bind_mw: ?*const anyopaque,
++    wr_local_inv: ?*const anyopaque,
++    wr_rdma_read: ?*const anyopaque,
++    wr_rdma_write: *const fn (qp: *QpEx, rkey: u32, remote_addr: u64) callconv(.c) void,
++    wr_rdma_write_imm: ?*const anyopaque,
++    wr_send: ?*const anyopaque,
++    wr_send_imm: ?*const anyopaque,
++    wr_send_inv: ?*const anyopaque,
++    wr_send_tso: ?*const anyopaque,
++    wr_set_ud_addr: ?*const anyopaque,
++    wr_set_xrc_srqn: ?*const anyopaque,
++    wr_set_inline_data: *const fn (qp: *QpEx, addr: *anyopaque, length: usize) callconv(.c) void,
++    wr_set_inline_data_list: ?*const anyopaque,
++    wr_set_sge: *const fn (qp: *QpEx, lkey: u32, addr: u64, length: u32) callconv(.c) void,
++    wr_set_sge_list: ?*const anyopaque,
++    wr_start: *const fn (qp: *QpEx) callconv(.c) void,
++    wr_complete: *const fn (qp: *QpEx) callconv(.c) c_int,
++    wr_abort: *const fn (qp: *QpEx) callconv(.c) void,
++    wr_atomic_write: ?*const anyopaque,
++    wr_flush: ?*const anyopaque,
++};
++
++/// rdma-core struct verbs_context grows upward before `sz` and `context`.
++/// Negative byte offsets from `&vctx->context` are stable across rdma-core versions.
++pub const verbs_abi_extended: usize = std.math.maxInt(usize);
++pub const ctx_off = struct {
++    pub const sz: usize = 8;
++    pub const create_qp_ex: usize = 56;
++    pub const create_cq_ex: usize = 120;
++    pub const alloc_td: usize = 192;
++    pub const dealloc_td: usize = 200;
++    pub const alloc_parent_domain: usize = 208;
++};
++
++/// Resolves an extended verb from `verbs_context` (Linux rdma-core `verbs_get_ctx_op` equivalent).
++pub fn verbsCtxOp(comptime Fn: type, ctx: *Context, comptime neg_off: usize) ?Fn {
++    if (@import("builtin").os.tag != .linux) return null;
++    if (ctx.abi_compat != @as(?*anyopaque, @ptrFromInt(verbs_abi_extended))) return null;
++    const base = @intFromPtr(ctx);
++    const sz = @as(*const usize, @ptrFromInt(base - ctx_off.sz)).*;
++    if (sz < neg_off + @sizeOf(Context)) return null;
++    return @as(*const ?Fn, @ptrFromInt(base - neg_off)).*;
++}
++
++pub const cq_init_attr_mask_pd: u32 = 1 << 1;
++pub const qp_init_attr_pd: u32 = 1 << 0;
++pub const qp_init_attr_send_ops_flags: u32 = 1 << 6;
++pub const qp_ex_with_rdma_write: u64 = 1 << 0;
++
+ pub const port_active = 4;
+ pub const link_thunderbolt = 100;
+ pub const qpt_rc = 2;
+@@ -304,3 +423,33 @@ test "the ABI matches verbs.h" {
+     try t.expectEqual(36, @offsetOf(Wc, "wc_flags"));
+     try t.expectEqual(32, @sizeOf(GidEntry));
+ }
++
++test "extended verbs ABI matches Linux rdma-core verbs.h" {
++    const builtin = @import("builtin");
++    if (builtin.os.tag != .linux) return error.SkipZigTest;
++    const t = std.testing;
++    try t.expectEqual(@as(usize, 4), @sizeOf(TdInitAttr));
++    try t.expectEqual(@as(usize, 48), @sizeOf(ParentDomainInitAttr));
++    try t.expectEqual(@as(usize, 0), @offsetOf(ParentDomainInitAttr, "pd"));
++    try t.expectEqual(@as(usize, 8), @offsetOf(ParentDomainInitAttr, "td"));
++    try t.expectEqual(@as(usize, 16), @offsetOf(ParentDomainInitAttr, "comp_mask"));
++    try t.expectEqual(@as(usize, 56), @sizeOf(CqInitAttrEx));
++    try t.expectEqual(@as(usize, 40), @offsetOf(CqInitAttrEx, "comp_mask"));
++    try t.expectEqual(@as(usize, 48), @offsetOf(CqInitAttrEx, "parent_domain"));
++    try t.expectEqual(@as(usize, 136), @sizeOf(QpInitAttrEx));
++    try t.expectEqual(@as(usize, 60), @offsetOf(QpInitAttrEx, "comp_mask"));
++    try t.expectEqual(@as(usize, 64), @offsetOf(QpInitAttrEx, "pd"));
++    try t.expectEqual(@as(usize, 128), @offsetOf(QpInitAttrEx, "send_ops_flags"));
++    try t.expectEqual(@sizeOf(Qp), @offsetOf(QpEx, "comp_mask"));
++    if (builtin.cpu.arch == .aarch64 and builtin.abi.isGnu()) {
++        try t.expectEqual(@as(usize, 368), @sizeOf(QpEx));
++        try t.expectEqual(@as(usize, 176), @offsetOf(QpEx, "wr_id"));
++        try t.expectEqual(@as(usize, 184), @offsetOf(QpEx, "wr_flags"));
++        try t.expectEqual(@as(usize, 232), @offsetOf(QpEx, "wr_rdma_write"));
++        try t.expectEqual(@as(usize, 296), @offsetOf(QpEx, "wr_set_inline_data"));
++        try t.expectEqual(@as(usize, 312), @offsetOf(QpEx, "wr_set_sge"));
++        try t.expectEqual(@as(usize, 328), @offsetOf(QpEx, "wr_start"));
++        try t.expectEqual(@as(usize, 336), @offsetOf(QpEx, "wr_complete"));
++        try t.expectEqual(@as(usize, 344), @offsetOf(QpEx, "wr_abort"));
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+index 527e25e0..eae05c00 100644
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -192,6 +192,7 @@ pub const Served = struct {
+         o.pf_overlap_site = o.pf_overlap > 0 and try knobs.pfOverlapSite(&knobs.env); // the site pieces' `_finish_k`
+         o.stream_rb = try knobs.streamRb(&knobs.env); // TF_DSV41_STREAM_RB: the twin's variants
+         o.index_bound = try knobs.indexBound(&knobs.env); // TF_DSV41_INDEX_BOUND: `_scores_b` / `_dtopk_b` variants
++        o.short_idx_skip = try knobs.shortIdxSkip(&knobs.env); // TF_DSV41_SHORT_IDX_SKIP: visible-prefix iota_vis
+         o.mhc_site_rows = try knobs.mhcSiteRows(&knobs.env); // the site pieces' `_finish_k` rows
+         if (o.pf_overlap > 0) o.branches = (try @import("branches.zig").settings()).on;
+         if (try knobs.indexBudget(&knobs.env)) |b| o.index_budget = b;
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index c65aeefb..43410393 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -98,6 +98,8 @@ pub const Options = struct {
+     stream_rb: i64 = 0,
+     /// TF_DSV41_INDEX_BOUND: decode index scores and top-k as row-bounded twins that stop at each row's visible end
+     index_bound: bool = false,
++    /// TF_DSV41_SHORT_IDX_SKIP (0050; default 1 via serve_knobs.shortIdxSkip): skip decode indexer scoring/top-k when end <= ratio * index_topk
++    short_idx_skip: bool = false,
+     /// decode knob set (same bits): ATTN_SPLIT, ATTN_ROPE, MHC_TAIL, MHC_DEFER, RG_PRUNE, PRUNE_KIT, MOE_BF16, RMS_FOLD
+     r1: bool = false,
+     /// TF_DSV41_ROUTER_GROUP_ROT: wide grouping and expert input rotation in one launch (default off).
+@@ -418,12 +420,15 @@ pub const Emitter = struct {
+ 
+     pub const linSrcs = block_prefetch.linSrcs;
+     pub const l2pfSources = block_prefetch.l2pfSources;
++    pub const l2pfSourcesNoIx = block_prefetch.l2pfSourcesNoIx;
++    pub const skipIndexFor = block_prefetch.skipIndexFor;
+     pub const srcSizes = block_prefetch.srcSizes;
+     pub const take = block_prefetch.take;
+     pub const prefetchO = block_prefetch.prefetchO;
+     pub const paced = block_prefetch.paced;
+     pub const prefetchF = block_prefetch.prefetchF;
+     pub const prefetchX = block_prefetch.prefetchX;
++    pub const prefetchXDecode = block_prefetch.prefetchXDecode;
+ 
+     const Group = struct { ws: []const []const u8, ks: []const i64, ns: []const i64 };
+ 
+@@ -536,7 +541,7 @@ pub const Emitter = struct {
+             try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D }) });
+             try moe.mhc(e, L, "hc_ffn", .boundary);
+             try moe.moe(e, L);
+-            if (i + 1 < layers.len) try e.prefetchX(layers[i + 1]);
++            if (i + 1 < layers.len) try e.prefetchXDecode(layers[i + 1]);
+             // `r1` (MOE_BF16): down_combine stores the partial as bf16, the exchange takes it as is
+             if (e.o.r1)
+                 try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) })
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 9e7f4203..f298247c 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -193,11 +193,13 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     const x = try e.buf("w.out", .{}, .bf16, &.{ n, D });
+     const indexer = md == .full or md == .reindex;
+     const own_kv = md == .full;
++    const idx_ratio: i64 = if (md == .reindex) e.cfg.compressRatio(kv_src.?) else ratio;
++    const skip_index = e.skipIndexFor(L);
+     // the indexer's head weights (a bf16 GEMV over the normed input)
+     const iw = try e.buf("L.ix_w", .{}, .bf16, &.{ n, IH });
+     // index layer: fork, side indexer chain, main q group, join, attn; other layers: side SWA store, main q group
+-    if (indexer) e.fork();
+-    if (indexer) try e.triton("_plain", .{ n, IH, 1 }, &.{
++    if (indexer and !skip_index) e.fork();
++    if (indexer and !skip_index) try e.triton("_plain", .{ n, IH, 1 }, &.{
+         .{ .name = "X", .arg = x },                                                        .{ .name = "x_rs", .arg = .{ .i = D } },
+         .{ .name = "W", .arg = try e.weight("L{d}.attn.ix_wp", .{L}, .f32, &.{ IH, D }) }, .{ .name = "w_rs", .arg = .{ .i = D } },
+         .{ .name = "OUT", .arg = iw },                                                     .{ .name = "K", .arg = .{ .i = D } },
+@@ -282,7 +284,14 @@ pub fn attention(e: *Emitter, L: u32) !void {
+             .{ .name = "ROWS", .arg = .{ .b = false } },                                     .{ .name = "PDL", .arg = .{ .b = false } },
+         });
+     }
+-    if (indexer) try e.index(L, if (e.o.r1) qa else qn, iw, qnorm);
++    if (indexer) {
++        if (skip_index) {
++            const sel = try e.selection(L);
++            try e.glue("iota_vis", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = idx_ratio } });
++        } else {
++            try e.index(L, if (e.o.r1) qa else qn, iw, qnorm);
++        }
++    }
+     const early: ?Received = if (indexer and e.o.pool != null and e.o.pool.?.split and e.o.pool.?.early and (n <= 16 or e.o.rows))
+         try e.exchange(kv_src.?, e.cfg.compressRatio(kv_src.?), (try e.selection(L))[0])
+     else
+diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
+index 6e622bd0..c5992bca 100644
+--- a/zig/src/families/deepseek_v41/block_index.zig
++++ b/zig/src/families/deepseek_v41/block_index.zig
+@@ -8,8 +8,8 @@ const Arg = calls.Arg;
+ const Emitter = block.Emitter;
+ const Norm = block.Emitter.Norm;
+ 
+-/// attn_cuda's MAX_EPT: past 8 CTAs x 512 threads x 31 entries a selection runs the Triton dtopk instead.
+-const topk_max_ept: i64 = 31;
++/// attn_cuda's MAX_EPT: past 8 CTAs x 512 threads x 45 entries (184,320 keys) a selection runs the Triton dtopk instead.
++const topk_max_ept: i64 = 45;
+ 
+ /// topk.plan: (cluster CTAs, entries a thread) for `nk` entries.
+ fn topkPlan(nk: i64, cl_in: ?i64) [2]i64 {
+@@ -177,7 +177,7 @@ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64,
+     const k: i64 = e.cfg.index_topk;
+     const pl = topkPlan(nk, null);
+     if (pl[1] > topk_max_ept) {
+-        // past attn_cuda's plan limit (8 x 512 x 31 entries): Triton _dtopk with counts, then candidate blocks
++        // past attn_cuda's plan limit (8 x 512 x 45 entries): Triton _dtopk with counts, then candidate blocks
+         if (reindex) return error.Unsupported;
+         try e.triton(dtopk, .{ n, 1, 1 }, &.{
+             .{ .name = "S", .arg = scores },             .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },
+@@ -195,7 +195,7 @@ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64,
+         const nb = std.math.divCeil(i64, nk, cbs) catch unreachable;
+         const bp = topkPlan(nb, null);
+         if (bp[1] > topk_max_ept) {
+-            // past 8 x 512 x 31 blocks too (positions past ~1,015,808): dtopk.blocks (_dtopk mode 2, no counts)
++            // past 8 x 512 x 45 blocks too (positions past ~1,474,560): dtopk.blocks (_dtopk mode 2, no counts)
+             const cb: i64 = e.cfg.candidate_blocks;
+             return e.triton(dtopk, .{ n, 1, 1 }, &.{
+                 .{ .name = "S", .arg = scores },              .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },
+diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
+index 3a0e97d3..b76c9838 100644
+--- a/zig/src/families/deepseek_v41/block_prefetch.zig
++++ b/zig/src/families/deepseek_v41/block_prefetch.zig
+@@ -2,10 +2,21 @@
+ 
+ const std = @import("std");
+ const block = @import("block.zig");
++const buffers = @import("buffers.zig");
++const config = @import("config.zig");
+ const Emitter = block.Emitter;
+ const L2Src = block.Emitter.L2Src;
+ const L2Site = block.Emitter.L2Site;
+ 
++/// True when `block_attn.attention(L)` bypasses the indexer (`ix_wp`, `ix_wq_b`, scoring) via `iota_vis`.
++pub fn skipIndexFor(e: *const Emitter, L: u32) bool {
++    const md = e.cfg.mode(L);
++    const indexer = md == .full or md == .reindex;
++    if (!indexer or !e.o.short_idx_skip or e.o.front_stage) return false;
++    const idx_ratio: i64 = if (md == .reindex) e.cfg.compressRatio(e.cfg.kvSource(L).?) else e.cfg.compressRatio(L);
++    return idx_ratio > 0 and e.end() <= idx_ratio * @as(i64, e.cfg.index_topk);
++}
++
+ /// l2pf._lin_tensors: every projection's suh and svh, then their trellis words; a float projection's matrix whole.
+ pub fn linSrcs(e: *Emitter, out: *std.ArrayList(L2Src), ws: []const []const u8, ks: []const i64, ns: []const i64) !void {
+     for (ws, ks, ns) |w, k, n| if (e.w.plain(w)) {
+@@ -59,6 +70,44 @@ pub fn l2pfSources(e: *Emitter, L: u32, site: L2Site) ![]const L2Src {
+     return out.items;
+ }
+ 
++/// Site "x" for an indexer layer whose indexer is skipped at short context: xGroup + wq_b only (omits unused ix_wq_b).
++pub fn l2pfSourcesNoIx(e: *Emitter, L: u32) ![]const L2Src {
++    var out: std.ArrayList(L2Src) = .empty;
++    const xg = try e.xGroup(L);
++    try e.linSrcs(&out, xg.ws, xg.ks, xg.ns);
++    const qg = try e.qGroup(L);
++    if (qg.ws.len > 0) try e.linSrcs(&out, qg.ws[0..1], qg.ks[0..1], qg.ns[0..1]);
++    return out.items;
++}
++
++/// Reads TF_DSV41_L2PF_SKIP_IX (default true; kept out of block.Options so persistent session identity stays stable).
++pub fn skipIxEnabled() bool {
++    const raw = std.c.getenv("TF_DSV41_L2PF_SKIP_IX") orelse return true;
++    const s = std.mem.trim(u8, std.mem.span(raw), " \t");
++    if (s.len == 0) return true;
++    return !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
++}
++
++/// Registers persistent "s.L<i>.pf.x.noix" table buffers in `p` so short-context decode programs can bind them.
++pub fn addShortTables(p: *buffers.Plan, a: std.mem.Allocator, cfg: *const config.Config, w: *const block.Widths, o: block.Options, layers: []const u32) !void {
++    if (o.format == .release_fp8 or !o.short_idx_skip or !skipIxEnabled() or o.front_stage) return;
++    var e: Emitter = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = 1, .start = 0 };
++    for (layers) |L| {
++        const md = cfg.mode(L);
++        if (md != .full and md != .reindex) continue;
++        const rows = e.take(try e.srcSizes(try l2pfSourcesNoIx(&e, L)));
++        if (rows <= 0) continue;
++        const role = try std.fmt.allocPrint(p.a, "s.L{d}.pf.x.noix", .{L});
++        const bytes: u64 = @intCast(rows * 16);
++        const g = try p.sizes.getOrPut(p.a, role);
++        if (!g.found_existing) {
++            g.value_ptr.* = bytes;
++        } else {
++            g.value_ptr.* = @max(g.value_ptr.*, bytes);
++        }
++    }
++}
++
+ pub fn srcSizes(e: *Emitter, srcs: []const L2Src) ![]const u64 {
+     const out = try e.a.alloc(u64, srcs.len);
+     for (srcs, out) |x, *y| y.* = x.bytes;
+@@ -108,8 +157,18 @@ pub fn prefetchF(e: *Emitter, L: u32) !void {
+     try e.paced(try e.fmt("s.L{d}.pf.f", .{L}), e.take(try e.srcSizes(try e.l2pfSources(L, .f))));
+ }
+ 
+-/// Site "x" of the block before `nxt` (after its MoE): `nxt`'s x group, then its q group.
++/// Site "x" for prefill: always includes ix_wq_b because prefill attention still executes the indexer projection.
+ pub fn prefetchX(e: *Emitter, nxt: u32) !void {
+     if (e.o.format == .release_fp8) return;
+     try e.paced(try e.fmt("s.L{d}.pf.x", .{nxt}), e.take(try e.srcSizes(try e.l2pfSources(nxt, .x))));
+ }
++
++/// Site "x" for decode: omits unused ix_wq_b when decode attention skips the indexer at short context.
++pub fn prefetchXDecode(e: *Emitter, nxt: u32) !void {
++    if (e.o.format == .release_fp8) return;
++    if (skipIxEnabled() and skipIndexFor(e, nxt)) {
++        try e.paced(try e.fmt("s.L{d}.pf.x.noix", .{nxt}), e.take(try e.srcSizes(try l2pfSourcesNoIx(e, nxt))));
++        return;
++    }
++    try e.paced(try e.fmt("s.L{d}.pf.x", .{nxt}), e.take(try e.srcSizes(try e.l2pfSources(nxt, .x))));
++}
+diff --git a/zig/src/families/deepseek_v41/block_stage.zig b/zig/src/families/deepseek_v41/block_stage.zig
+index c84311c0..fbbe1ce8 100644
+--- a/zig/src/families/deepseek_v41/block_stage.zig
++++ b/zig/src/families/deepseek_v41/block_stage.zig
+@@ -22,7 +22,9 @@ pub fn emitStage(a: std.mem.Allocator, c: *const Config, w: *const block.Widths,
+     var buf: [stage.front_end]u32 = undefined;
+     const layers = buf[0 .. range.end - range.first];
+     for (layers, range.first..) |*l, i| l.* = @intCast(i);
+-    var e = try block.initWindow(a, c, w, o, layers, n, start);
++    var opts = o;
++    opts.short_idx_skip = false;
++    var e = try block.initWindow(a, c, w, opts, layers, n, start);
+     const input: ?StageBoundary = if (rank == .spark_a) null else try boundary(&e);
+     try e.windowWith(layers, false, rank == .spark_a);
+     // Finish the last FFN's post on the sender; the receiver's first attention uses site2 and sent pre coefficients.
+@@ -38,7 +40,9 @@ pub fn emitFront(a: std.mem.Allocator, c: *const Config, w: *const block.Widths,
+     try stage.validate(c);
+     var layers: [stage.front_end]u32 = undefined;
+     for (&layers, 0..) |*l, i| l.* = @intCast(i);
+-    var e = try block.initWindow(a, c, w, o, &layers, n, start);
++    var opts = o;
++    opts.short_idx_skip = false;
++    var e = try block.initWindow(a, c, w, opts, &layers, n, start);
+     try e.windowWith(&layers, false, true);
+     // Finish layer 31's FFN post on the front stage so layer 32 starts at site2 with residual and premix.
+     try moe.postOnly(&e, null);
+diff --git a/zig/src/families/deepseek_v41/block_test.zig b/zig/src/families/deepseek_v41/block_test.zig
+index 4cf2d000..24c2cf88 100644
+--- a/zig/src/families/deepseek_v41/block_test.zig
++++ b/zig/src/families/deepseek_v41/block_test.zig
+@@ -324,3 +324,37 @@ test "with `r1` a float ix_wq_b reads the q rows its own `_rms` launch normed" {
+     }
+     try t.expectEqualStrings(normed orelse return error.TestUnexpectedResult, plain_x orelse return error.TestUnexpectedResult);
+ }
++
++test "l2pf_skip_ix (0112): short-context decode prefetchXDecode omits ix_wq_b and binds s.L<i>.pf.x.noix" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    const c: Config = .{};
++    var e: block.Emitter = .{ .a = a, .cfg = &c, .w = &w, .o = .{ .short_idx_skip = true }, .n = 1, .start = 0 };
++    const noix = try e.l2pfSourcesNoIx(2);
++    var saw_wqb = false;
++    for (noix) |s| {
++        try t.expect(std.mem.indexOf(u8, s.name, "ix_wq_b") == null);
++        if (std.mem.indexOf(u8, s.name, "wq_b") != null) saw_wqb = true;
++    }
++    try t.expect(saw_wqb);
++    var saw_short = false;
++    for (try block.emit(a, &c, &w, .{ .short_idx_skip = true }, &.{ 1, 2 }, 1, 0, false)) |call| {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_l2pace_v1.paced")) {
++            const role = call.args[0].arg.opaque_table.role.buf;
++            if (std.mem.eql(u8, role, "s.L2.pf.x.noix")) saw_short = true;
++            try t.expect(!std.mem.eql(u8, role, "s.L2.pf.x"));
++        }
++    }
++    try t.expect(saw_short);
++    var saw_long = false;
++    for (try block.emit(a, &c, &w, .{ .short_idx_skip = true }, &.{ 1, 2 }, 1, 2000, false)) |call| {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_l2pace_v1.paced")) {
++            const role = call.args[0].arg.opaque_table.role.buf;
++            if (std.mem.eql(u8, role, "s.L2.pf.x")) saw_long = true;
++            try t.expect(!std.mem.eql(u8, role, "s.L2.pf.x.noix"));
++        }
++    }
++    try t.expect(saw_long);
++}
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 10cd6fd4..2fc9aa59 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -43,7 +43,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     for (f.glue) |fun| note(fun, 256, 0, 1);
+     for (f.pfglue, 0..) |fun, i| note(fun, if (i == 0) 1024 else 256, 0, 1);
+     if (f.ds_cands) |fun| note(fun, 1024, 0, 1);
+-    inline for (.{ "pick_pack", "ds_stage", "ds_stage_rows", "vs_choose" }) |name| if (@field(f, name)) |fun| {
++    inline for (.{ "pick_pack", "ds_stage", "ds_stage_rows", "vs_choose", "iota_vis" }) |name| if (@field(f, name)) |fun| {
+         note(fun, 256, 0, 1);
+     };
+     if (f.pick_merge) |fun| note(fun, 1024, 0, 1);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index be2ae568..f76b2918 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 98, 55, 34, 54 }, counts);
++    try t.expectEqual([4]usize{ 100, 55, 34, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index 448ec4a4..1c9b0d3a 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -220,6 +220,8 @@ pub const Forward = struct {
+     pub fn plan(f: *Forward, buckets: []const u32) !buffers.Plan {
+         var p: buffers.Plan = .{ .a = f.arena.allocator() };
+         for (buckets) |n| try p.add(try f.program(n));
++        if (f.stage_rank == null and !f.front_stage)
++            try @import("block_prefetch.zig").addShortTables(&p, f.arena.allocator(), f.cfg, f.widths, f.opts, try f.backbone(f.arena.allocator()));
+         for (buckets) |n| f.planned_rows = @max(f.planned_rows, n);
+         return p;
+     }
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index 5fa2bbd5..2b05f81b 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -32,6 +32,11 @@ pub fn selectionGlue(k: anytype, r: *run.Runner, c: *const calls.Call, step: []c
+         try k.visibleCounts(try r.tensorAddr(sel), @intCast(sel.shape[1]), try r.tensorAddr(x[2].arg.t), @intCast(x[3].arg.i), @intCast(sel.shape[0]), try r.tensorAddr(x[1].arg.t));
+         return true;
+     }
++    if (std.mem.eql(u8, step, "iota_vis")) {
++        const sel = x[0].arg.t;
++        try k.iotaVis(try r.tensorAddr(sel), try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[2].arg.t), @intCast(sel.shape[0]), @intCast(sel.shape[1]), @intCast(x[3].arg.i));
++        return true;
++    }
+     if (std.mem.eql(u8, step, "block_pos")) {
+         const v: i32 = @intCast(x[1].arg.i);
+         try r.d.check(r.d.api.cuMemsetD32Async(try r.tensorAddr(x[0].arg.t), @bitCast(v), 1, r.stream.handle), "cuMemsetD32Async");
+diff --git a/zig/src/families/deepseek_v41/graphs.zig b/zig/src/families/deepseek_v41/graphs.zig
+index 1bec3383..b611e8d9 100644
+--- a/zig/src/families/deepseek_v41/graphs.zig
++++ b/zig/src/families/deepseek_v41/graphs.zig
+@@ -72,8 +72,8 @@ pub const Settings = struct {
+     }
+ };
+ 
+-/// The end (exclusive) of bucket `b`: `size` steps, then x `grow` (truncated) rounded up to `size`, at least one step.
+-pub fn endOf(b: u32, size: u64, grow: f64) u64 {
++/// Legacy context bucket end (exclusive): `size` steps, then x `grow` (truncated) rounded up to `size`.
++fn legacyEndOf(b: u32, size: u64, grow: f64) u64 {
+     var e: u64 = size * @min(b + 1, linear);
+     var i: u32 = linear;
+     while (i <= b) : (i += 1) {
+@@ -86,6 +86,17 @@ pub fn endOf(b: u32, size: u64, grow: f64) u64 {
+     return e;
+ }
+ 
++/// The end (exclusive) of bucket `b`: for default size 2048, sub-buckets 512 and 1024 precede 2048+ so
++/// short-context graphs skip all 8 (<=512) or ratio-2 (<=1024) indexers; custom bucket sizes are unchanged.
++pub fn endOf(b: u32, size: u64, grow: f64) u64 {
++    if (size == 2048) {
++        if (b == 0) return 512;
++        if (b == 1) return 1024;
++        return legacyEndOf(b - 2, size, grow);
++    }
++    return legacyEndOf(b, size, grow);
++}
++
+ /// The context bucket of a window whose last position is `last` (the first bucket ending past it).
+ pub fn bucketOf(last: u64, size: u64, grow: f64) u32 {
+     var b: u32 = 0;
+@@ -410,25 +421,30 @@ pub const EngramStage = struct {
+ 
+ // -- host tests ---------------------------------------------------------------------------------------------------
+ 
+-test "graphs: context buckets as Python's (2,048 steps to 32K, then 1.25x rounded up to 2,048)" {
+-    // _ends(2048, 1.25, ...) = 2048, 4096, ..., 32768, 40960, 51200, 65536, 81920, 102400, 129024, ...
+-    const want = [_]u64{ 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624, 28672, 30720, 32768, 40960, 51200, 65536, 81920, 102400, 129024 };
++test "graphs: context buckets (512, 1024, then 2,048 steps to 32K, then 1.25x rounded up to 2,048)" {
++    const want = [_]u64{ 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624, 28672, 30720, 32768, 40960, 51200, 65536, 81920, 102400, 129024 };
+     for (want, 0..) |e, b| try std.testing.expectEqual(e, endOf(@intCast(b), 2048, 1.25));
+     try std.testing.expectEqual(@as(u32, 0), bucketOf(0, 2048, 1.25));
+-    try std.testing.expectEqual(@as(u32, 0), bucketOf(2047, 2048, 1.25));
+-    try std.testing.expectEqual(@as(u32, 1), bucketOf(2048, 2048, 1.25));
+-    try std.testing.expectEqual(@as(u32, 16), bucketOf(32768, 2048, 1.25));
+-    try std.testing.expectEqual(@as(u32, 17), bucketOf(40960, 2048, 1.25));
+-    try std.testing.expectEqual(@as(u64, 2047), bucketEnd(0, 2048, 1 << 20, 1.25));
+-    try std.testing.expectEqual(@as(u64, 3999), bucketEnd(1, 2048, 4000, 1.25)); // capped at limit - 1
+-    // grow 1: equal steps throughout
+-    try std.testing.expectEqual(@as(u64, 2048 * 20), endOf(19, 2048, 1.0));
++    try std.testing.expectEqual(@as(u32, 0), bucketOf(511, 2048, 1.25));
++    try std.testing.expectEqual(@as(u32, 1), bucketOf(512, 2048, 1.25));
++    try std.testing.expectEqual(@as(u32, 1), bucketOf(1023, 2048, 1.25));
++    try std.testing.expectEqual(@as(u32, 2), bucketOf(1024, 2048, 1.25));
++    try std.testing.expectEqual(@as(u32, 2), bucketOf(2047, 2048, 1.25));
++    try std.testing.expectEqual(@as(u32, 3), bucketOf(2048, 2048, 1.25));
++    try std.testing.expectEqual(@as(u32, 18), bucketOf(32768, 2048, 1.25));
++    try std.testing.expectEqual(@as(u32, 19), bucketOf(40960, 2048, 1.25));
++    try std.testing.expectEqual(@as(u64, 511), bucketEnd(0, 2048, 1 << 20, 1.25));
++    try std.testing.expectEqual(@as(u64, 1023), bucketEnd(1, 2048, 1 << 20, 1.25));
++    try std.testing.expectEqual(@as(u64, 2047), bucketEnd(2, 2048, 1 << 20, 1.25));
++    try std.testing.expectEqual(@as(u64, 3999), bucketEnd(3, 2048, 4000, 1.25)); // capped at limit - 1
++    // grow 1: equal steps throughout (past 512/1024 sub-buckets)
++    try std.testing.expectEqual(@as(u64, 2048 * 20), endOf(21, 2048, 1.0));
+ }
+ 
+ test "graphs: emitted start puts the window's end at the bucket's end" {
+     const s: Settings = .{};
+-    // a 5-row window in bucket 0: rows end at 2047, so end = start + n = 2048, NK = 2048 / ratio
+-    try std.testing.expectEqual(@as(i64, 2043), emitStart(5, 0, s, 1 << 20));
++    // a 5-row window in bucket 0: rows end at 511, so end = start + n = 512
++    try std.testing.expectEqual(@as(i64, 507), emitStart(5, 0, s, 1 << 20));
+ }
+ 
+ test "graphs: MemAvailable in GiB" {
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 76d1a1f6..08f506ab 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -330,3 +330,18 @@ pub fn carry(o: Ops, src: u64, ld: usize, accepted: u64, row: usize, cols: usize
+     a.add(out);
+     try o.glueGo(.carry, cols, &a);
+ }
++
++/// Short-context exact visible-prefix selection (0050): sel[r, j] = j < nvis ? j : -1, cnt[r] = nvis.
++pub fn iotaVis(o: Ops, sel: u64, cnt: u64, pos64: u64, rows: usize, K: usize, ratio: u32) !void {
++    const f = o.f.iota_vis orelse return error.Unsupported;
++    if (rows == 0) return;
++    if (ratio < 1 or K < 1) return error.Shape;
++    var a: cuda.Args = .{};
++    a.add(sel);
++    a.add(cnt);
++    a.add(pos64);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(K)));
++    a.add(@as(c_int, @intCast(ratio)));
++    try o.go(f, .{ rows, 1, 1 }, 256, 0, null, &a);
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 70c1004b..9c310635 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -64,6 +64,8 @@ pub const Functions = struct {
+     ds_stage_rows: ?cuda.Function = null,
+     /// glue.cu's device keyed choice (vsample.choose; the sampled rounds' device start); optional
+     vs_choose: ?cuda.Function = null,
++    /// glue.cu's short-context exact visible-prefix selection (0050: TF_DSV41_SHORT_IDX_SKIP); optional
++    iota_vis: ?cuda.Function = null,
+     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
+ 
+     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
+@@ -126,6 +128,7 @@ pub const Functions = struct {
+         f.ds_stage = m_glue.function(glue.ds_stage_sym) catch null;
+         f.ds_accept_rows = m_glue.function(glue.ds_accept_rows_sym) catch null;
+         f.ds_stage_rows = m_glue.function(glue.ds_stage_rows_sym) catch null;
++        f.iota_vis = m_glue.function("dsv41_iota_vis") catch null;
+         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
+         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
+         return f;
+@@ -564,6 +567,7 @@ pub const Ops = struct {
+     pub const pickPack = glue_ops.pickPack;
+     pub const pickMerge = glue_ops.pickMerge;
+     pub const carry = glue_ops.carry;
++    pub const iotaVis = glue_ops.iotaVis;
+ 
+     /// tfl2pf launch_segments: (address, bytes) table prefetched to L2 (bulk: cp.async.bulk.prefetch).
+     pub fn l2Segments(o: Ops, table: u64, n: usize, grid: usize, threads: usize, chunk: u32, bulk: bool) !void {
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 7b7438f1..4a9582b7 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -108,7 +108,7 @@ pub const attn = struct {
+ pub const topk = struct {
+     pub const NT = 512;
+     pub const MAXCL = 8;
+-    pub const MAXEPT = 31;
++    pub const MAXEPT = 45; // 8 x 512 x 45 = 184,320 keys (odd ept; dynamic smem 92,160 B + static 3,232 B <= 101,376 B)
+ 
+     pub const Job = extern struct { s: u64 = 0, ss: i64 = 0, cand: u64 = 0, cs: i64 = 0, out: u64 = 0, os: i64 = 0, cnt: u64 = 0, nk: c_int = 0, k: c_int = 0, mode: c_int = 0, ept: c_int = 0 };
+     pub const Args = extern struct { job: [2]Job, pos: u64 = 0, pos64: c_int = 0, ratio: c_int = 0, bs: c_int = 0 };
+diff --git a/zig/src/families/deepseek_v41/l2pf.zig b/zig/src/families/deepseek_v41/l2pf.zig
+index e7773850..d21d2d4a 100644
+--- a/zig/src/families/deepseek_v41/l2pf.zig
++++ b/zig/src/families/deepseek_v41/l2pf.zig
+@@ -145,8 +145,33 @@ fn fill(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights, s
+         try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = table, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
+         p.tables += 1;
+     };
++    var noix_tables: usize = 0;
++    for (try f.backbone(a)) |L| {
++        const md = f.cfg.mode(L);
++        if (md != .full and md != .reindex) continue;
++        const role = try std.fmt.bufPrint(&nb, "s.L{d}.pf.x.noix", .{L});
++        const table = r.addressOf(role) orelse continue;
++        const srcs = try e.l2pfSourcesNoIx(L);
++        const at = try a.alloc(?Located, srcs.len);
++        for (srcs, at) |x, *y| y.* = try locate(r, weights, x);
++        var spans: std.ArrayList(Span) = .empty;
++        try take(&spans, a, srcs, at, f.opts.l2pf_budget);
++        const want = rowsOf(srcs, f.opts.l2pf_budget);
++        if (spans.items.len != want) {
++            log.err("l2pf: {s} resolves {d} spans, the emitter's table holds {d}", .{ role, spans.items.len, want });
++            return error.L2pfTable;
++        }
++        const words = try a.alloc(i64, 2 * spans.items.len);
++        for (spans.items, 0..) |sp, i| {
++            words[2 * i] = @intCast(sp.addr);
++            words[2 * i + 1] = @intCast(sp.bytes);
++        }
++        try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = table, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
++        p.tables += 1;
++        noix_tables += 1;
++    }
+     r.l2pf = &p.side;
+-    log.info("l2pf: bulk, {d} MiB a site, {d} tables (o {d:.1} / f {d:.1} / x {d:.1} MiB), sites x / f paced at {d} GB/s on {d} CTAs, windows <= {d} rows, a side stream", .{ f.opts.l2pf_budget >> 20, p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
++    log.info("l2pf: bulk, {d} MiB a site, {d} tables (o {d:.1} / f {d:.1} / x {d:.1} MiB, skip_ix={} ({d} tables)), sites x / f paced at {d} GB/s on {d} CTAs, windows <= {d} rows, a side stream", .{ f.opts.l2pf_budget >> 20, p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), @import("block_prefetch.zig").skipIxEnabled(), noix_tables, f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
+     return p;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/rowmode.zig b/zig/src/families/deepseek_v41/rowmode.zig
+index e951c69f..41f70798 100644
+--- a/zig/src/families/deepseek_v41/rowmode.zig
++++ b/zig/src/families/deepseek_v41/rowmode.zig
+@@ -106,7 +106,7 @@ pub const Rewriter = struct {
+                 if (b.a < 0 or b.n < 1 or b.a + b.n > w.R) return error.BadCall;
+                 try w.blocks.put(w.a, args[0].arg.t.role.buf, b);
+             }
+-            if (eq(c.name, "glue.counts")) {
++            if (eq(c.name, "glue.counts") or eq(c.name, "glue.iota_vis")) {
+                 // [sel, counts, positions int64 [R], ratio]: each row's own position
+                 if (args.len != 4) return error.BadCall;
+                 args[2].arg = w.col(.pos);
+diff --git a/zig/src/families/deepseek_v41/rows_test.zig b/zig/src/families/deepseek_v41/rows_test.zig
+index f85812f0..17a03578 100644
+--- a/zig/src/families/deepseek_v41/rows_test.zig
++++ b/zig/src/families/deepseek_v41/rows_test.zig
+@@ -273,7 +273,7 @@ test "row mode: split KV's dense exchange reads the stacked split table; a union
+ 
+ // -- 1M context, 4 slots, the served knobs ----
+ 
+-/// The reference attention plan's entries a thread (512 threads, MAX_CL 8, 4096 a CTA); past 31 dtopk runs instead.
++/// The reference attention plan's entries a thread (512 threads, MAX_CL 8, 4096 a CTA); past 45 dtopk runs instead.
+ fn pyEpt(nk: i64) i64 {
+     const cl = @max(1, @min(8, std.math.divCeil(i64, nk, 4096) catch unreachable));
+     var ept = @max(1, std.math.divCeil(i64, nk, cl * 512) catch unreachable);
+@@ -304,12 +304,12 @@ fn pyExpect(cfg: *const Config, R: i64, end: i64, budget: i64) Counts {
+             if (cand) x.block_keys += nb;
+             x.counts += 1;
+             if (nb > 1) x.blocks += nb;
+-        } else if (pyEpt(nvis) <= 31) {
++        } else if (pyEpt(nvis) <= 45) {
+             x.topk += 1; // attn_cuda.select (select_blocks: both jobs in one launch)
+         } else {
+             x.dtopk += 1; // dtopk.select
+             if (cand) {
+-                if (pyEpt(std.math.divCeil(i64, nvis, cfg.candidate_block_size) catch unreachable) <= 31) x.topk += 1 else x.dtopk += 1;
++                if (pyEpt(std.math.divCeil(i64, nvis, cfg.candidate_block_size) catch unreachable) <= 45) x.topk += 1 else x.dtopk += 1;
+             }
+         }
+     }
+@@ -317,7 +317,7 @@ fn pyExpect(cfg: *const Config, R: i64, end: i64, budget: i64) Counts {
+ }
+ 
+ fn servedOptions(limit: i64) block.Options {
+-    var o: block.Options = .{ .limit = limit, .r1 = true, .expert_topp = 0.85, .index_budget = 64 << 20, .rows = true, .rope_rows = limit + 2048 };
++    var o: block.Options = .{ .limit = limit, .r1 = true, .expert_topp = 0.85, .index_budget = 64 << 20, .rows = true, .rope_rows = limit + 2048, .short_idx_skip = false };
+     o.pool = poolOf(limit, false);
+     return o;
+ }
+@@ -560,8 +560,81 @@ test "TF_DSV41_ROUND_GRAPH=split on the served row window: head + tail = the win
+     };
+ }
+ 
++test "short_idx_skip (0050): skips all 8 indexers at <=512, ratio-2 (3) at <=1024, 0 at >1024, and rewrites iota_vis in rowmode" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    const cfg: Config = .{};
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    var o: block.Options = .{ .limit = 8192, .r1 = true, .expert_topp = 0.85, .branches = true, .short_idx_skip = true };
++    o.pool = poolOf(o.limit, false);
++    const pts = o.pool.?.pts;
++    const s: graphs.Settings = .{};
++    const cases = [_]struct { last: u64, want_iota: usize, want_scores: usize }{
++        .{ .last = 100, .want_iota = 8, .want_scores = 0 },
++        .{ .last = 600, .want_iota = 3, .want_scores = 5 },
++        .{ .last = 1500, .want_iota = 0, .want_scores = 8 },
++    };
++    for (cases) |tc| {
++        const ctx = graphs.bucketOf(tc.last, s.bucket, s.grow);
++        const start = graphs.emitStart(4, ctx, s, @intCast(o.limit));
++        const one = try block.emit(a, &cfg, &w, o, &backbone, 4, start, true);
++        const rows = try rowmode.transform(a, one, 4, .{ .slots = S, .rmax = rmax, .pts = pts });
++        var n_iota: usize = 0;
++        var n_scores: usize = 0;
++        for (rows) |c| {
++            if (c.glue and std.mem.eql(u8, c.name, "glue.iota_vis")) {
++                n_iota += 1;
++                try testing.expectEqualStrings(rowmode.table_role, c.args[2].arg.t.role.buf);
++            }
++            if (c.triton and (std.mem.eql(u8, c.name, "_scores") or std.mem.eql(u8, c.name, "_scores_b"))) {
++                n_scores += 1;
++            }
++        }
++        try testing.expectEqual(tc.want_iota, n_iota);
++        try testing.expectEqual(tc.want_scores, n_scores);
++    }
++}
++
+ test {
+     _ = graphs; // graphs.zig's own tests (the room rule, the bucket ends)
+     _ = @import("forms_inplace.zig"); // TF_DSV41_FORMS_INPLACE's binding
+     _ = @import("ex_stacks.zig"); // TF_DSV41_EX_STACKS's pairs and binding
+ }
++
++test "index top-k MAXEPT=45 keeps 126,977..184,320 keys in CUDA and falls back to dtopk at 184,321" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    const cfg: Config = .{};
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    const o = servedOptions(1 << 20);
++    const pts = o.pool.?.pts;
++
++    const topk = @import("dsv41_kernels").ops.topk;
++    try testing.expectEqual(@as(usize, 45), topk.MAXEPT);
++    try testing.expectEqual(@as(u32, 92_160), topk.smem(topk.MAXEPT));
++
++    const cases = [_]struct { end: i64, expect_dtopk: bool }{
++        .{ .end = 126_976, .expect_dtopk = false },
++        .{ .end = 126_977, .expect_dtopk = false },
++        .{ .end = 184_320, .expect_dtopk = false },
++        .{ .end = 184_321, .expect_dtopk = true },
++    };
++    for (cases) |tc| {
++        const one = try block.emit(a, &cfg, &w, o, &backbone, 1, tc.end - 1, true);
++        const rows = try rowmode.transform(a, one, 1, .{ .slots = S, .rmax = rmax, .pts = pts });
++        const n = try checkProgram(one, rows, 1, pts);
++        try expectSelections(n, pyExpect(&cfg, 1, tc.end, o.index_budget));
++        if (tc.expect_dtopk) {
++            try testing.expect(n.dtopk > 0);
++        } else {
++            try testing.expectEqual(@as(usize, 0), n.dtopk);
++            try testing.expect(n.topk > 0);
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index a9a02ec6..dd8e77d0 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -100,6 +100,11 @@ pub fn indexBound(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_INDEX_BOUND", get("TF_DSV41_INDEX_BOUND"), false);
+ }
+ 
++/// TF_DSV41_SHORT_IDX_SKIP (1 by default): skip decode indexer scoring/top-k when end <= ratio * index_topk.
++pub fn shortIdxSkip(get: Get) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_SHORT_IDX_SKIP", get("TF_DSV41_SHORT_IDX_SKIP"), true);
++}
++
+ /// TF_DSV41_PREFETCH_AHEAD (0 by default): the next prompt segment's Engram reads before this one runs.
+ pub fn prefetchAhead(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_PREFETCH_AHEAD", get("TF_DSV41_PREFETCH_AHEAD"), false);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 23eb698d..b2efbc02 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -7,6 +7,7 @@ const Forward = @import("forward.zig").Forward;
+ const env = pk.env;
+ const gmGu2 = pk.gmGu2;
+ const indexBound = pk.indexBound;
++const shortIdxSkip = pk.shortIdxSkip;
+ const indexBudget = pk.indexBudget;
+ const kvNormStore = pk.kvNormStore;
+ const mhcPfRows = pk.mhcPfRows;
+@@ -55,6 +56,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.pf_tbo = try pfTbo(&env);
+     f.opts.stream_rb = try streamRb(&env);
+     f.opts.index_bound = try indexBound(&env);
++    f.opts.short_idx_skip = try shortIdxSkip(&env);
+     // TF_DSV41_BRANCHES: the side stream exists before any capture
+     if (f.branches == null) f.branches = try @import("branches.zig").install(f.gpa, f, rank);
+     // TF_DSV41_PF_OVERLAP: the pieces' exchanges go on the branches' side stream (one peer: TP=2)
+@@ -100,6 +102,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     log.info("KV norm/store fusion: {s}", .{if (f.opts.kv_norm_store) "on" else "off"});
+     log.info("router grouping/rotation fusion: {s}", .{if (f.opts.router_group_rot) "on" else "off"});
+     if (f.opts.index_bound) log.info("index bound: decode index scores stop at each row's own keys (_scores_b)", .{});
++    if (f.opts.short_idx_skip) log.info("short-context indexer skip: visible-prefix iota_vis when end <= ratio * index_topk (TF_DSV41_SHORT_IDX_SKIP)", .{});
+     if (f.opts.x3ld_epi) log.info("x3ld epilogues: gateup_epilogue / down_combine fused into decode expert streamer (TF_DSV41_X3LD_EPI; r8={s}, pd={d})", .{ if (f.opts.x3ld_epi_r8) "on" else "off", f.opts.x3ld_epi_pd });
+     if (f.opts.stream_rb == 1) log.info("stream top-k: _stream_pf (the next tile's key loads issued ahead)", .{});
+     if (f.opts.stream_rb > 1) log.info("stream top-k: {d} rows a program (_stream_rb{d})", .{ f.opts.stream_rb, f.opts.stream_rb });
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index d884cf76..cec47780 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -84,6 +84,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_PF_OVERLAP_SITE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_PF_TBO", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_INDEX_BOUND", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++            .{ .name = "TF_DSV41_SHORT_IDX_SKIP", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_X3LD_EPI", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_PF_DENSE", .scope = .dsv41, .kind = .word, .words = &.{ "off", "0", "no", "false", "fused" }, .word_values = &.{ 0, 0, 0, 0, 1 }, .fold = true, .trim = " ", .forms = "off or 0 or no or false or fused" },
+             .{ .name = "TF_DSV41_GM_V2", .scope = .dsv41, .kind = .word, .words = &.{ "0", "1", "split" }, .fold = false, .trim = " \t", .forms = "0 or 1 or split" },
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 0f227cb2..9e7a800f 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -25,6 +25,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_SLOT_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FORMS_INPLACE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_EX_STACKS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_L2PF_SKIP_IX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (omit ix_wq_b from site .x L2PF when short-context indexer skip is active; default 1)" },
+     .{ .name = "TF_DSV41_STREAM_LAZY", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GRAPH_LOG", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_WIN_PROF", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
