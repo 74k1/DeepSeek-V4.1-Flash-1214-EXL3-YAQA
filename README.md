@@ -24,7 +24,7 @@ This repository provides three components:
 1. **Quantization recipe** — Smart-YAQA + EAQ EXL3 conversion (`2.86 bpw`
    hybrid, `96.99 GiB/Spark`, zero `2.0 bpw` layers) plus an optional isolated
    104-tensor `wo_b` abliteration overlay pipeline.
-2. **Engine patch series** — 14 self-contained patches under
+2. **Engine patch series** — 15 self-contained patches under
    [`patches/tensorfold/`](patches/tensorfold/) (Apache-2.0; see [`LICENSE`](LICENSE)
    and [`NOTICE`](NOTICE)) applied directly to vanilla
    `ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c` — including
@@ -326,7 +326,7 @@ patches/
   apply_exllamav3_patches.py    Idempotent 10-hunk patcher for turboderp-org/exllamav3
   tensorfold/
     README.md                   Build instructions against vanilla ashhart/TensorFold @ 0d6f7697
-    01..14-*.patch              Self-contained 14-patch TensorFold series (CUDA vision, RoCE TD/inline, v1.4–v1.5.2, v1.4.7)
+    01..15-*.patch              Self-contained 15-patch TensorFold series (CUDA vision, RoCE TD/inline, v1.4–v1.5.2, v1.4.7)
 recipe/
   default_2.86bpw.yaml          Reference 2.86 bpw Hybrid EXL3 bitrate map
   measured_1214_sensitivity.json Measured per-layer routed Fisher traces (L0..L39)

@@ -1,5 +1,5 @@
 # Reproducible ARM64 (GB10 sm_121) serving image built from pure vanilla
-# ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c + patches/tensorfold/01..14.
+# ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c + patches/tensorfold/01..15.
 #
 # Build from the repository root on a DGX Spark (aarch64):
 #   docker build -f serve/Dockerfile -t deepseek-1214-tensorfold:0d6f7697-p14 .
@@ -87,6 +87,6 @@ ENV PATH="/opt/tensorfold/bin:${PATH}" \
     NVIDIA_DRIVER_CAPABILITIES="compute,utility"
 
 LABEL org.tensorfold.zig-commit="0d6f769775afd2e66896eb1081b59c7a1318155c" \
-      org.tensorfold.patches="01..14"
+      org.tensorfold.patches="01..15"
 
 CMD ["tensorfold-dsv41", "--help"]

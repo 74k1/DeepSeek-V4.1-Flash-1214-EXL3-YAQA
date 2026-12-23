@@ -69,7 +69,7 @@ if ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
   if [[ "${SKIP_BUILD}" == "1" ]]; then
     echo "WARNING: Docker image '${IMAGE}' not found locally (--skip-build set)."
   else
-    echo "Building ${IMAGE} from vanilla ashhart/TensorFold @ ${TENSORFOLD_REV:-0d6f769775afd2e66896eb1081b59c7a1318155c} + patches/tensorfold/01..14..."
+    echo "Building ${IMAGE} from vanilla ashhart/TensorFold @ ${TENSORFOLD_REV:-0d6f769775afd2e66896eb1081b59c7a1318155c} + patches/tensorfold/01..15..."
     docker build -f "${SCRIPT_DIR}/Dockerfile" -t "${IMAGE}" "${ROOT_DIR}"
   fi
 fi

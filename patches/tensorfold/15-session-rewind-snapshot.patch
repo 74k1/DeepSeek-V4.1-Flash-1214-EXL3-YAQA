@@ -1,0 +1,434 @@
+Subject: [PATCH 15] DeepSeek-V4.1 sessions: opt-in snapshot before the last user message
+
+License: Apache-2.0 (see LICENSE and NOTICE).
+A saved prompt state resumes only a prompt that starts with all of its tokens.
+The round planner saved one state for each prompt, at the last 16-token grid
+point before the prompt's end. A client that replaces its last user message on
+every turn (Autolith's "Temporary context") therefore never matched the saved
+state, and each turn prefilled from token 0.
+
+  - TF_DSV41_SESSION_REWIND=1 (default 0) also saves the last grid point before
+    the text of the last user message. The server already computes that position
+    (Request.rewind_len); the lane host now gives it to the round planner.
+  - The point is strictly before the text, because the encoder joins a user
+    message to the tool result before it ("</tool_result>\n\n") and the last
+    token before the text can change with it.
+  - A prompt that resumes past its last user message makes no extra snapshot.
+    An extra snapshot adds one prefill piece and one entry (about 8 MB) to
+    TF_DSV41_SESSION_RAM_MIB. It shares the KV pool pages of the prompt.
+  - A request with images has no rewind_len and keeps its one snapshot.
+  - With the setting off, the planner makes the same pieces and snapshots as
+    before.
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 590aefa0..edbf08ac 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -560,6 +560,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_SESSION_RAM_MIB` | tool, test | other |
+ | `TF_DSV41_SESSION_RESIDENT` | tool, test | other |
+ | `TF_DSV41_SESSION_RESIDENT_GIB` | tool, test | other |
++| `TF_DSV41_SESSION_REWIND` | tool, test | other |
+ | `TF_DSV41_SESSION_SKIP_COVERED` | tool, test | other |
+ | `TF_DSV41_SESSION_SLOTS` | tool, test | other |
+ | `TF_DSV41_SESSION_SLOTS_FRESH` | tool | loads |
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index babe25e9..f2f55c25 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -33,7 +33,7 @@ pub const Rounds = struct {
+     pub const Wait = @import("wait_reason.zig").Wait;
+     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
+     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, variant: u1 = 0 };
++    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, variant: u1 = 0, rewind_len: u32 = 0 };
+ 
+     pub const VTable = struct {
+         /// An admission pass starts (a lane is free and requests wait).
+@@ -80,7 +80,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
+             const job = h.queued.items[i];
+             var why: []const u8 = "";
+-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .variant = job.request.variant }, &why);
++            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .variant = job.request.variant, .rewind_len = job.request.rewind_len }, &why);
+             switch (v) {
+                 .admit => {
+                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;
+diff --git a/zig/src/core/lane_rounds_test.zig b/zig/src/core/lane_rounds_test.zig
+index 68c17235..db29c5df 100644
+--- a/zig/src/core/lane_rounds_test.zig
++++ b/zig/src/core/lane_rounds_test.zig
+@@ -29,12 +29,14 @@ test "a round planner: prompts in pieces between the other streams' decode round
+         waits: u32 = 0,
+         rounds: u32 = 0,
+         mixed: u32 = 0, // rounds that ran a piece while another stream decoded
++        rewind: u32 = 0,
+         fn self(ctx: *anyopaque) *@This() {
+             return @ptrCast(@alignCast(ctx));
+         }
+         fn beginAdmit(_: *anyopaque) void {}
+         fn admit(ctx: *anyopaque, ask: api.Rounds.Ask, _: *[]const u8) api.Rounds.Verdict {
+             const p = self(ctx);
++            p.rewind = @max(p.rewind, ask.rewind_len);
+             for (p.seqs.items) |x| if (!x.decoding) {
+                 p.waits += 1;
+                 return .{ .wait = .engine_busy };
+@@ -109,7 +111,7 @@ test "a round planner: prompts in pieces between the other streams' decode round
+     defer b1.tokens.deinit(gpa);
+     defer b2.tokens.deinit(gpa);
+     const r1: Request = .{ .prompt = &p1, .max_tokens = 40 };
+-    const r2: Request = .{ .prompt = &p2, .max_tokens = 12 };
++    const r2: Request = .{ .prompt = &p2, .max_tokens = 12, .rewind_len = 5 };
+     const e = host.engine();
+     // both queued before the first round, so the second waits whatever the scheduler does
+     try e.submit(1, &r1, .{ .ctx = &b1, .event = Box.event });
+@@ -121,6 +123,7 @@ test "a round planner: prompts in pieces between the other streams' decode round
+         try std.testing.expectEqual(Reason.length, try b2.wait());
+     }
+     host.stop();
++    try std.testing.expectEqual(@as(u32, 5), pl.rewind);
+     // the replies are the whole-prompt path's tokens
+     for ([_]struct { p: []const u32, b: *Box }{ .{ .p = &p1, .b = &b1 }, .{ .p = &p2, .b = &b2 } }) |c| {
+         var history: std.ArrayList(u32) = .empty;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index f76b2918..62d7ab8d 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 100, 55, 34, 54 }, counts);
++    try t.expectEqual([4]usize{ 101, 55, 34, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kv/rewind_test.zig b/zig/src/families/deepseek_v41/kv/rewind_test.zig
+new file mode 100644
+index 00000000..1fd850fe
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kv/rewind_test.zig
+@@ -0,0 +1,164 @@
++//! TF_DSV41_SESSION_REWIND: a client that replaces its last user message every turn resumes before that message.
++
++const std = @import("std");
++const sessions = @import("sessions");
++const sess = @import("sess.zig");
++const sched = @import("sched.zig");
++
++const t = std.testing;
++const gpa = t.allocator;
++const tag = 7;
++const fams = [_]sessions.Family{.{ .name = "comp.20", .ratio = 1, .row_bytes = 4 }};
++
++/// A fake model's bounded state: a hash of every token before `pos`, as the real rings depend on the whole history.
++const State = struct {
++    pos: u64 = 0,
++    hash: u64 = 0,
++
++    fn feed(s: *State, ids: []const i32) void {
++        for (ids) |id| s.hash = std.hash.Wyhash.hash(s.hash, std.mem.asBytes(&id));
++        s.pos += ids.len;
++    }
++    fn bounded(s: State) !sessions.store.Bounded {
++        const p = try gpa.create(State);
++        p.* = s;
++        return .{ .ptr = p, .vtable = &.{ .nbytes = nbytes, .blobs = blobs, .release = release } };
++    }
++    fn nbytes(_: *anyopaque) u64 {
++        return 8 << 20;
++    }
++    fn blobs(_: *anyopaque, _: std.mem.Allocator) anyerror![]sessions.disk.Blob {
++        return error.Unused;
++    }
++    fn release(p: *anyopaque) void {
++        gpa.destroy(@as(*State, @ptrCast(@alignCast(p))));
++    }
++};
++
++const World = struct {
++    pool: sessions.Pool,
++    host: sessions.HostPool,
++    store: sessions.Store,
++    slot: *sessions.Slot,
++    p: sched.Planner,
++    ids: []const i32 = &.{},
++
++    fn init(w: *World, rewind: bool) !void {
++        w.pool = try sessions.Pool.init(gpa, .{ .families = &fams }, 1 << 16, 1, 0);
++        errdefer w.pool.deinit();
++        w.host = try sessions.HostPool.init(gpa, &w.pool);
++        errdefer w.host.deinit();
++        w.store = try sessions.Store.init(gpa, t.io, &w.pool, w.host.store(), null, .{});
++        errdefer w.store.deinit();
++        w.slot = try w.pool.newSlot(1 << 14);
++        w.p = sched.Planner.init(gpa, .{ .rewind = rewind });
++    }
++    fn deinit(w: *World) void {
++        w.p.deinit();
++        w.store.deinit();
++        w.host.deinit();
++        w.pool.deinit();
++    }
++    fn look(ctx: *anyopaque, _: usize) anyerror!sched.Store.Look {
++        const w: *World = @ptrCast(@alignCast(ctx));
++        const h = (try w.store.find(tag, w.ids)) orelse return .{};
++        return if (h.pos >= w.ids.len) .{} else .{ .hit = .{ .id = h.id, .pos = h.pos, .ram = h.ram } };
++    }
++    fn pages(ctx: *anyopaque, _: usize, hit: ?sched.Store.Hit, keep: []const u32, extra: u32, spills: *std.ArrayList(u32)) anyerror!sess.Plan {
++        const w: *World = @ptrCast(@alignCast(ctx));
++        const h: ?sessions.store.Hit = if (hit) |x| .{ .id = x.id, .pos = x.pos, .ram = x.ram } else null;
++        return sess.admit(&w.store, h, w.ids.len, 8, w.slot.capacity, keep, extra, spills);
++    }
++
++    /// One request, planned, restored, prefilled and saved: where it resumed. Its state must equal a fresh prefill's.
++    fn turn(w: *World, ids: []const i32, rewind: u64) !u64 {
++        w.ids = ids;
++        var round = w.p.beginAdmit();
++        defer round.deinit(gpa);
++        const a = (try w.p.admit(&round, .{ .key = 1, .n = ids.len, .max_new = 8, .submitted = 0, .rewind = rewind }, .{ .ctx = w, .vtable = &.{ .look = look, .pool = pages } }, 0, null)).admit;
++        defer w.p.ended(1);
++        w.slot.reserve(a.need);
++        defer _ = w.slot.releaseAll() catch unreachable;
++        var s: State = .{};
++        if (a.hit) |h| s = @as(*State, @ptrCast(@alignCast((try w.store.restoreRam(h.id, w.slot)).ptr))).*;
++        const at = s.pos;
++        var out: std.ArrayList(sched.Piece) = .empty;
++        defer out.deinit(gpa);
++        var finals: std.ArrayList(usize) = .empty;
++        defer finals.deinit(gpa);
++        while (finals.items.len == 0) {
++            try w.p.plan(null, &out, &finals);
++            for (out.items) |x| {
++                try t.expectEqual(s.pos, x.start);
++                try w.slot.ensure(x.end);
++                s.feed(ids[x.start..x.end]);
++                if (x.save) _ = try w.store.save(w.slot, try s.bounded(), ids[0..x.end], tag, 1);
++            }
++            w.p.after(0, 0);
++        }
++        var fresh: State = .{};
++        fresh.feed(ids[0 .. ids.len - 1]);
++        try t.expectEqual(fresh, s);
++        return at;
++    }
++};
++
++test "rewind: a replaced last user message costs its own tokens, not the history, and only with the setting" {
++    const reply = 500;
++    const note = 1450;
++    // every offset of the split on the 16-token grid; the text starts one token after the last shared one
++    for (3000..3017) |history| for ([_]bool{ false, true }) |on| {
++        var first: [3016 + note]i32 = undefined;
++        for (&first, 0..) |*x, i| x.* = @intCast(i);
++        var second: [3016 + reply + note]i32 = undefined;
++        for (&second, 0..) |*x, i| x.* = @intCast(if (i < history) i else 100_000 + i);
++        var w: World = undefined;
++        try w.init(on);
++        defer w.deinit();
++        try t.expectEqual(@as(u64, 0), try w.turn(first[0 .. history + note], history + 1));
++        const want: u64 = if (on) history / sched.grid * sched.grid else 0;
++        try t.expectEqual(want, try w.turn(second[0 .. history + reply + note], history + reply + 1));
++    };
++}
++
++test "rewind: a turn that resumes past its last user message makes no extra snapshot" {
++    var ids: [2600]i32 = undefined;
++    for (&ids, 0..) |*x, i| x.* = @intCast(i);
++    var w: World = undefined;
++    try w.init(true);
++    defer w.deinit();
++    try t.expectEqual(@as(u64, 0), try w.turn(ids[0..2000], 1001));
++    try t.expectEqual(@as(u64, 2), w.store.stats.saves);
++    try t.expectEqual(@as(u64, 1984), try w.turn(&ids, 1001));
++    try t.expectEqual(@as(u64, 3), w.store.stats.saves);
++}
++
++test "rewind: the snapshots of a prompt, whole or restarted after a damaged entry" {
++    const Case = struct { rewind: u64, on: bool = true, want: []const u64 };
++    for ([_]Case{
++        .{ .rewind = 500, .want = &.{ 496, 992 } },
++        .{ .rewind = 500, .on = false, .want = &.{992} },
++        .{ .rewind = 0, .want = &.{992} }, // no user message, or an image request
++        .{ .rewind = 64, .want = &.{992} }, // under session_min
++        .{ .rewind = 995, .want = &.{992} }, // the replay point itself
++    }) |c| for ([_]bool{ false, true }) |damaged| {
++        var p = sched.Planner.init(gpa, .{ .rewind = c.on });
++        defer p.deinit();
++        var round = p.beginAdmit();
++        defer round.deinit(gpa);
++        _ = try p.admit(&round, .{ .key = 1, .n = 1000, .max_new = 8, .submitted = 0, .rewind = c.rewind }, null, 0, null);
++        if (damaged) p.damaged(1);
++        var out: std.ArrayList(sched.Piece) = .empty;
++        defer out.deinit(gpa);
++        var finals: std.ArrayList(usize) = .empty;
++        defer finals.deinit(gpa);
++        var got: std.ArrayList(u64) = .empty;
++        defer got.deinit(gpa);
++        while (finals.items.len == 0) {
++            try p.plan(null, &out, &finals);
++            for (out.items) |x| if (x.save and x.run) try got.append(gpa, x.end);
++            p.after(0, 0);
++        }
++        try t.expectEqualSlices(u64, c.want, got.items);
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index a184ce1e..70709c1d 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -176,6 +176,7 @@ pub const Settings = struct {
+     concurrent: u64 = 1,
+     session_min: u64 = 64, // shorter prompts are not snapshotted
+     sessions: bool = true, // a session store is open (prompt snapshots at the replay point)
++    rewind: bool = false, // TF_DSV41_SESSION_REWIND: also a snapshot before the last user message's text
+     adapt: ?Adapt = null, // adaptive rows (on whenever the floor is): null = the fixed rows
+     floor: ?Floor = null, // the memory floor (null: no memory source)
+     price: PriceKnobs = .{},
+@@ -189,6 +190,7 @@ pub const Settings = struct {
+         if (try envInt("TF_DSV41_LONG_PROMPT")) |v| s.long_prompt = v;
+         if (try envInt("TF_DSV41_PREFILL_CONCURRENT")) |v| s.concurrent = v;
+         if (!(s.share > 0.0 and s.share <= 1.0) or s.long_prompt < 1) return error.BadSettings;
++        s.rewind = try @import("sys").environment.read(bool, "TF_DSV41_SESSION_REWIND", s.rewind);
+         if (try envInt("TF_DSV41_INDEX_BUDGET_MIB")) |v| s.price.budget_mib = v;
+         if (try envFloat("TF_DSV41_FLOOR_PF_CHUNK_GIB")) |v| s.price.chunk_gib = v;
+         if (try envFloat("TF_DSV41_FLOOR_PF_INDEX_GIB")) |v| s.price.index_gib = v;
+@@ -227,8 +229,8 @@ fn envFloat(name: [:0]const u8) !?f64 {
+     return @import("sys").environment.read(?f64, name, null);
+ }
+ 
+-/// A queued request as the planner sees it (`key`: the host's handle for it).
+-pub const Job = struct { key: usize, n: u64, max_new: u64, submitted: f64 };
++/// A queued request as the planner sees it (`key`: the host's handle; `rewind`: its last user text's start, 0: none).
++pub const Job = struct { key: usize, n: u64, max_new: u64, submitted: f64, rewind: u64 = 0 };
+ 
+ /// The session store's side of an admission (sessions_gpu.zig on the GPU path; the host gate's store in the test).
+ pub const Store = struct {
+@@ -270,7 +272,8 @@ pub const Seq = struct {
+     submitted: f64,
+     done: u64, // prompt tokens in the slot's state (prefill progress)
+     cached: u64 = 0, // the tokens its saved prefix gave it at admission
+-    save_at: ?u64, // the replay point still to snapshot at
++    rewind: u64 = 0, // where the last user message's text starts (0: none)
++    save_at: ?u64, // the next point to snapshot at: before the last user message's text, then the replay point
+     decoding: bool = false,
+     long: bool = false,
+     price: ?Price = null,
+@@ -414,14 +417,17 @@ pub const Planner = struct {
+         r.longs += @intFromBool(long);
+         if (price) |pr| r.owed += pr.total();
+         r.admitted += 1;
+-        try p.seqs.append(p.gpa, .{ .key = job.key, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .save_at = p.savePoint(job.n, cached), .long = long, .price = price });
++        try p.seqs.append(p.gpa, .{ .key = job.key, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .rewind = job.rewind, .save_at = p.savePoint(job.n, job.rewind, cached), .long = long, .price = price });
+         return .{ .admit = .{ .need = pp.need, .hit = hit, .miss = look.miss } };
+     }
+ 
+-    fn savePoint(p: *const Planner, n: u64, cached: u64) ?u64 {
++    /// The next snapshot past `from`: the grid point before the last user message's text, then the replay point.
++    fn savePoint(p: *const Planner, n: u64, rewind: u64, from: u64) ?u64 {
+         if (!p.s.sessions) return null;
+         const s = snapshotPoint(n);
+-        return if (s > cached and s >= p.s.session_min) s else null;
++        const r = if (p.s.rewind) snapshotPoint(rewind) else 0;
++        if (r > from and r >= p.s.session_min and r < s) return r;
++        return if (s > from and s >= p.s.session_min) s else null;
+     }
+ 
+     /// Refused only when nothing is live and it waited `refuse_s` with its price still past usable less the hard floor.
+@@ -486,7 +492,7 @@ pub const Planner = struct {
+             // a piece is at least one grid step and may overrun the budget: saturating to 0 ends the round
+             budget -|= end - x.done;
+             x.done = end;
+-            if (save) x.save_at = null;
++            if (save) x.save_at = p.savePoint(x.n, x.rewind, end);
+         }
+         for (p.seqs.items) |*x| if (!x.decoding and x.done == x.n - 1) {
+             if (!x.damaged) try finals.append(p.gpa, x.key);
+@@ -533,7 +539,7 @@ pub const Planner = struct {
+             x.done = 0;
+             x.decoding = false;
+             x.long = x.n > p.s.long_prompt;
+-            x.save_at = if (p.s.sessions) snapshotPoint(x.n) else null;
++            x.save_at = if (p.s.sessions) p.savePoint(x.n, x.rewind, 0) orelse snapshotPoint(x.n) else null;
+         };
+         var prefilling = false;
+         for (p.seqs.items) |x| prefilling = prefilling or !x.decoding;
+@@ -600,4 +606,5 @@ test "a prompt that leaves mid-prefill is kept at its last grid point, if that i
+ test {
+     _ = @import("sched_test.zig");
+     _ = @import("sched_crash_test.zig");
++    _ = @import("rewind_test.zig");
+ }
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index d768702b..aa663571 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -91,7 +91,7 @@ pub const SchedHost = struct {
+         h.cur = ask;
+         const store: ?sched.Store = if (h.gt.sessions != null) .{ .ctx = h, .vtable = &.{ .look = lookFn, .pool = poolFn } } else null;
+         const before = h.p.counts;
+-        const v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s }, store, h.now(), h.memory()) catch |e| {
++        const v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s, .rewind = ask.rewind_len }, store, h.now(), h.memory()) catch |e| {
+             words.* = @errorName(e);
+             return .refuse;
+         };
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 9e7a800f..f0175792 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -64,6 +64,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_SESSION_SKIP_COVERED", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_DELTA", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_SLOTS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_SESSION_REWIND", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ENGRAM_QD", .scope = .dsv41, .kind = .u32, .forms = "a whole reader-thread count from 0 to 4294967295 (0 reads serially)" },
+     .{ .name = "TF_DSV41_ENGRAM_READERS", .scope = .dsv41, .kind = .u32, .max = 32, .forms = "a whole reader-thread count from 0 to 32 (0 reads serially)" },
+     .{ .name = "TF_DSV41_GEN_STREAMS", .scope = .dsv41, .kind = .size, .min = 1, .forms = "a whole request count from 1 to the native size maximum" },
+diff --git a/zig/src/server/deepseek_fixture_test.zig b/zig/src/server/deepseek_fixture_test.zig
+index 60965379..ee8574ac 100644
+--- a/zig/src/server/deepseek_fixture_test.zig
++++ b/zig/src/server/deepseek_fixture_test.zig
+@@ -91,6 +91,43 @@ fn body(a: std.mem.Allocator, c: json.Value) !json.Value {
+     return .{ .object = out };
+ }
+ 
++test "DeepSeek chat: a replaced last user message leaves all but one token before rewind_len to the next turn" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var tmp = try @import("hf_eos_fixture.zig").Fixture.init(a, std.testing.io, null);
++    defer tmp.deinit();
++    const mini = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "zig/src/families/deepseek_v41/fixtures/serve/mini_tokenizer.json", a, .limited(1 << 20));
++    try tmp.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "tokenizer.json", .data = mini });
++    try tmp.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
++    var problem: []const u8 = "";
++    const hf = try HfText.load(a, std.testing.io, tmp.path, null, a, &problem);
++    defer hf.deinit();
++    const srv = try Server.init(a, std.testing.io, Engine.engine(hf), hf.text(), .{ .served_name = "fixture", .model_ids = &.{"fixture"}, .enable_thinking = true, .use_drafts = false }, null);
++    defer srv.deinit();
++    // the encoder joins the note to the user text or tool result before it: "...</tool_result>\n\nNote"
++    const messages = (try json.parseText(a,
++        \\[{"role":"system","content":"Rules."},{"role":"user","content":"Fix the test."},
++        \\ {"role":"assistant","reasoning_content":"Look.","content":"","tool_calls":[{"id":"a","type":"function","function":{"name":"run","arguments":"{\"c\": \"ls\"}"}}]},
++        \\ {"role":"tool","tool_call_id":"a","content":"a.zig\nb.zig\n"},
++        \\ {"role":"assistant","reasoning_content":"Run.","content":"Running it.","tool_calls":[{"id":"b","type":"function","function":{"name":"run","arguments":"{\"c\": \"zig\"}"}}]},
++        \\ {"role":"tool","tool_call_id":"b","content":"ok"}]
++    )).ok.array;
++    const notes = (try json.parseText(a, "[{\"role\":\"user\",\"content\":\"Note: 08:00\"},{\"role\":\"user\",\"content\":\"Agenda: none\"}]")).ok.array;
++    const tools = (try json.parseText(a, "[{\"type\":\"function\",\"function\":{\"name\":\"run\",\"parameters\":{}}}]")).ok.array;
++    const prompt = @import("prompt.zig");
++    for ([_]usize{ 2, 4 }) |n| {
++        var cx: Cx = .{ .a = a };
++        const now: json.Value = .{ .array = try std.mem.concat(a, json.Value, &.{ messages[0..n], notes[0..1] }) };
++        const later: json.Value = .{ .array = try std.mem.concat(a, json.Value, &.{ messages[0 .. n + 2], notes[1..2] }) };
++        const ids = try prompt.renderIds(srv, &cx, now, tools, true, null, true);
++        const next = try prompt.renderIds(srv, &cx, later, tools, true, null, true);
++        const rewind = prompt.rewindLen(srv, &cx, now, now.array.len, tools, ids, true, null);
++        const shared = std.mem.indexOfDiff(u32, ids, next).?;
++        try std.testing.expect(rewind > 0 and shared < ids.len and shared + 1 >= rewind);
++    }
++}
++
+ test "DeepSeek chat: licensed encoder fixture through the server render path" {
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
