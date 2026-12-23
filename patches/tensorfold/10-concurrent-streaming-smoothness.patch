@@ -21,6 +21,7 @@ ashhart/TensorFold @ 0d6f7697 + patches 01-09:
 
 Modifications relative to MiaAI-Lab 0077/0078:
   - Adapted env_validate_test.zig rule count to match 0d6f7697 + patches 01-09.
+  - Turned the decode cap off in sched_test.zig: its reference batcher has none.
 
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
 index 93d67332..bc41d9b9 100644
@@ -74,6 +75,18 @@ index bfb6f562..a184ce1e 100644
              const target = if (x.save_at) |s| (if (x.done < s) s else x.n - 1) else x.n - 1;
              const end = pieceEnd(x.done, target, budget, grid);
              const save = x.save_at != null and end == x.save_at.?;
+diff --git a/zig/src/families/deepseek_v41/kv/sched_test.zig b/zig/src/families/deepseek_v41/kv/sched_test.zig
+index 9266bb59..04542a44 100644
+--- a/zig/src/families/deepseek_v41/kv/sched_test.zig
++++ b/zig/src/families/deepseek_v41/kv/sched_test.zig
+@@ -224,6 +224,7 @@ test "the round planner decides as the reference batcher: admissions, waits, pie
+     const S = g.settings;
+     var p = sched.Planner.init(gpa, .{
+         .rows = S.rows,
++        .decode_rows = 0, // the reference batcher has no decode cap
+         .short = S.short,
+         .share = S.share,
+         .long_prompt = S.long_prompt,
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
 index e7ef7171..0f227cb2 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig

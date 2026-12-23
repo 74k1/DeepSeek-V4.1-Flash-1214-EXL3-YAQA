@@ -14,7 +14,7 @@
 #        docker compose -f serve/docker-compose.yml --env-file serve/spark.env --profile rank0 up -d
 
 x-tensorfold-common: &tf-common
-  image: "${IMAGE:-deepseek-1214-tensorfold:0d6f7697-p14}"
+  image: "${IMAGE:-deepseek-1214-tensorfold:0d6f7697-p15}"
   init: true
   restart: unless-stopped
   network_mode: host

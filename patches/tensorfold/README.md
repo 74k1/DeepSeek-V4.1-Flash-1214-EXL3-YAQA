@@ -75,6 +75,7 @@ zig build -j10 \
   test-dsv41-cuda-host \
   test-kernel-symbols-host \
   test-dsv41-shared \
+  test-dsv41-kv \
   test-dsv41-draft \
   test-dsv41-assets-host \
   test-dsv41-token-map \
@@ -110,5 +111,5 @@ Installed artifacts under `./out/`:
 From the repository root on a DGX Spark (ARM64):
 
 ```sh
-docker build -f serve/Dockerfile -t deepseek-1214-tensorfold:0d6f7697-p14 .
+docker build -f serve/Dockerfile -t deepseek-1214-tensorfold:0d6f7697-p15 .
 ```

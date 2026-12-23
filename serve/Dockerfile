@@ -2,7 +2,7 @@
 # ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c + patches/tensorfold/01..15.
 #
 # Build from the repository root on a DGX Spark (aarch64):
-#   docker build -f serve/Dockerfile -t deepseek-1214-tensorfold:0d6f7697-p14 .
+#   docker build -f serve/Dockerfile -t deepseek-1214-tensorfold:0d6f7697-p15 .
 
 ARG CUDA_BASE=nvidia/cuda:13.0.0-devel-ubuntu24.04
 ARG TENSORFOLD_REV=0d6f769775afd2e66896eb1081b59c7a1318155c
@@ -53,6 +53,7 @@ RUN NVCC="$(command -v nvcc)" \
          test-dsv41-cuda-host \
          test-kernel-symbols-host \
          test-dsv41-shared \
+         test-dsv41-kv \
          test-dsv41-draft \
          test-dsv41-assets-host \
          test-dsv41-token-map \
