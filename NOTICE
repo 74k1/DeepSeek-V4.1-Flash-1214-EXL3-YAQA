@@ -49,6 +49,9 @@ DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
   memory reclaim defaults (NCCL trim, glibc malloc tuning, arena packing,
   ex_stacks, stream_lazy) onto vanilla TensorFold @ 0d6f7697 + patches 01-09,
   incorporating community contributions from pico-dgx-ds4 and @lxman.
+  patches/tensorfold/17-graph-capture-retry-and-session-restore.patch ports
+  v1.6.1 patches 0119 (@lxman), 0134 and 0135 (@hackenschere), which include
+  TensorFold fixes #9830 and #11378.
 
 DeepSeek-V4.1-Flash-1214
   https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214

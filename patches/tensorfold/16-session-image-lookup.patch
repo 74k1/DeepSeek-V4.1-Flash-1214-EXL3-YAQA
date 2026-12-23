@@ -1,0 +1,253 @@
+Subject: [PATCH 16] DeepSeek-V4.1 sessions: a prompt with images resumes its saved states
+
+License: Apache-2.0 (see LICENSE and NOTICE).
+The session store keeps an image's rows as virtual ids made from the image's
+hash (patch 09). The round planner looked the prompt up with the image's
+placeholder ids, so no saved state past the first image ever matched, and each
+turn of a chat that held an image prefilled from token 0.
+
+  - The lane host gives a queued request's images to the round planner, and the
+    planner looks up the ids the slot will save.
+  - A row's virtual id names its image and its position in it, so a state that
+    ends inside an image resumes only the same image. A prefill piece can
+    already start there.
+  - A DeepSeek request with images now has a rewind_len (patch 15), moved past
+    the rows of the images before it. It stays 0 if the template or the
+    processor adds rows of its own. Other model families keep 0.
+
+diff --git a/zig/src/core/engine_vision.zig b/zig/src/core/engine_vision.zig
+index dc315ce7..5410b0f5 100644
+--- a/zig/src/core/engine_vision.zig
++++ b/zig/src/core/engine_vision.zig
+@@ -46,6 +46,8 @@ pub const Vision = struct {
+     max_images: u32,
+     /// How the images share ``image_tokens``: the request's count, or the fixed share over ``max_images``.
+     image_share: ImageShare = .request,
++    /// The engine keeps the state before the last user message (`Request.rewind_len`) for a prompt with images too.
++    rewind: bool = false,
+     /// Video input, when the engine's family reads it.
+     video: ?VideoOffer = null,
+     /// The engine's words for a prepare error the server cannot word (a decoder library it lacks); null: the server's.
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index f2f55c25..e55e11ef 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -33,7 +33,7 @@ pub const Rounds = struct {
+     pub const Wait = @import("wait_reason.zig").Wait;
+     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
+     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, variant: u1 = 0, rewind_len: u32 = 0 };
++    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, variant: u1 = 0, rewind_len: u32 = 0, images: []const lanes.stream.Image = &.{} };
+ 
+     pub const VTable = struct {
+         /// An admission pass starts (a lane is free and requests wait).
+@@ -80,7 +80,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
+             const job = h.queued.items[i];
+             var why: []const u8 = "";
+-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .variant = job.request.variant, .rewind_len = job.request.rewind_len }, &why);
++            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .variant = job.request.variant, .rewind_len = job.request.rewind_len, .images = job.request.images }, &why);
+             switch (v) {
+                 .admit => {
+                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;
+diff --git a/zig/src/core/lane_rounds_test.zig b/zig/src/core/lane_rounds_test.zig
+index db29c5df..5e82f7ed 100644
+--- a/zig/src/core/lane_rounds_test.zig
++++ b/zig/src/core/lane_rounds_test.zig
+@@ -30,6 +30,7 @@ test "a round planner: prompts in pieces between the other streams' decode round
+         rounds: u32 = 0,
+         mixed: u32 = 0, // rounds that ran a piece while another stream decoded
+         rewind: u32 = 0,
++        images: usize = 0,
+         fn self(ctx: *anyopaque) *@This() {
+             return @ptrCast(@alignCast(ctx));
+         }
+@@ -37,6 +38,7 @@ test "a round planner: prompts in pieces between the other streams' decode round
+         fn admit(ctx: *anyopaque, ask: api.Rounds.Ask, _: *[]const u8) api.Rounds.Verdict {
+             const p = self(ctx);
+             p.rewind = @max(p.rewind, ask.rewind_len);
++            p.images = @max(p.images, ask.images.len);
+             for (p.seqs.items) |x| if (!x.decoding) {
+                 p.waits += 1;
+                 return .{ .wait = .engine_busy };
+@@ -111,7 +113,7 @@ test "a round planner: prompts in pieces between the other streams' decode round
+     defer b1.tokens.deinit(gpa);
+     defer b2.tokens.deinit(gpa);
+     const r1: Request = .{ .prompt = &p1, .max_tokens = 40 };
+-    const r2: Request = .{ .prompt = &p2, .max_tokens = 12, .rewind_len = 5 };
++    const r2: Request = .{ .prompt = &p2, .max_tokens = 12, .rewind_len = 5, .images = &.{.{ .pixels = &.{}, .gh = 1, .gw = 1, .at = 1, .tokens = 1 }} };
+     const e = host.engine();
+     // both queued before the first round, so the second waits whatever the scheduler does
+     try e.submit(1, &r1, .{ .ctx = &b1, .event = Box.event });
+@@ -124,6 +126,7 @@ test "a round planner: prompts in pieces between the other streams' decode round
+     }
+     host.stop();
+     try std.testing.expectEqual(@as(u32, 5), pl.rewind);
++    try std.testing.expectEqual(@as(usize, 1), pl.images);
+     // the replies are the whole-prompt path's tokens
+     for ([_]struct { p: []const u32, b: *Box }{ .{ .p = &p1, .b = &b1 }, .{ .p = &p2, .b = &b2 } }) |c| {
+         var history: std.ArrayList(u32) = .empty;
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index aa663571..d65c1de3 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -5,6 +5,7 @@ const api = @import("engine_api");
+ const kv = @import("kv");
+ const target = @import("target.zig");
+ const sg = @import("sessions_gpu.zig");
++const vision_prep = @import("vision_prep.zig");
+ 
+ const sched = kv.sched;
+ const Hit = kv.sessions.store.Hit;
+@@ -148,7 +149,10 @@ pub const SchedHost = struct {
+         const h = self(ctx);
+         std.debug.assert(key == h.cur.key);
+         const ss = h.gt.sessions.?;
+-        const x = try ss.findVariant(h.cur.prompt, h.cur.variant);
++        // the store keeps an image's rows as its virtual ids, not as the prompt's placeholders
++        var scratch: std.ArrayList(u32) = .empty;
++        defer scratch.deinit(h.gpa);
++        const x = try ss.findVariant(try vision_prep.withVids(h.gpa, h.cur.prompt, h.cur.images, &scratch), h.cur.variant);
+         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/vision_prep.zig b/zig/src/families/deepseek_v41/vision_prep.zig
+index b9a838c8..53537c73 100644
+--- a/zig/src/families/deepseek_v41/vision_prep.zig
++++ b/zig/src/families/deepseek_v41/vision_prep.zig
+@@ -3,6 +3,7 @@
+ const std = @import("std");
+ const picture = @import("core").picture;
+ const image_opts = @import("image_opts.zig");
++const Image = @import("lanes").stream.Image;
+ 
+ /// Virtual token id range for image positions: above the text vocabulary and below 2^31.
+ pub const VBASE: u32 = image_opts.VBASE;
+@@ -22,6 +23,18 @@ pub fn vid(hash: u64, p: u32) u32 {
+     return @intCast(VBASE + x % VSPAN);
+ }
+ 
++/// `ids` with each image's placeholder rows as its virtual ids, as `vision_rows.Rows.rewriteIds` writes a slot's.
++pub fn withVids(gpa: std.mem.Allocator, ids: []const u32, images: []const Image, scratch: *std.ArrayList(u32)) ![]const u32 {
++    if (images.len == 0) return ids;
++    scratch.clearRetainingCapacity();
++    try scratch.appendSlice(gpa, ids);
++    for (images) |im| {
++        if (@as(usize, im.at) + im.tokens > ids.len) return error.BadImageSpan;
++        for (scratch.items[im.at..][0..im.tokens], 0..) |*id, k| id.* = vid(im.hash, @intCast(k));
++    }
++    return scratch.items;
++}
++
+ /// DeepSeek-V4.1 `vision_config` plus `image_token_id` and text hidden width; defaults match 1214.
+ pub const Config = struct {
+     layers: u32 = 32,
+diff --git a/zig/src/families/deepseek_v41/vision_rows.zig b/zig/src/families/deepseek_v41/vision_rows.zig
+index 37680d7a..e445c0c7 100644
+--- a/zig/src/families/deepseek_v41/vision_rows.zig
++++ b/zig/src/families/deepseek_v41/vision_rows.zig
+@@ -465,6 +465,7 @@ pub const Prep = struct {
+             .image_tokens = image_tokens,
+             .max_images = max_images,
+             .image_share = share,
++            .rewind = true,
+             .explain = explain,
+         };
+     }
+@@ -492,3 +493,40 @@ test "vision_rows: checkWindow rejects virtual ids" {
+     try checkWindow(&.{ 1, 2, 129264 });
+     try std.testing.expectError(error.ImageInWindow, checkWindow(&.{ 1, vision_prep.VBASE + 42 }));
+ }
++
++test "vision_rows: a queued prompt's lookup words are the ids its slot saves" {
++    const gpa = std.testing.allocator;
++    const cfg: vision_prep.Config = .{};
++    var r = Rows.init(gpa, std.testing.io, undefined, cfg, undefined);
++    defer r.deinit();
++    const side = cfg.ratio; // one LLM cell
++    const g = vision_prep.llmGrid(side, side, cfg.ratio);
++    const n = vision_prep.spanTokens(g[0], g[1]);
++    const pixels = try gpa.alloc(f32, @as(usize, side) * side * cfg.patchValues());
++    defer gpa.free(pixels);
++    @memset(pixels, 0);
++    const ids = try gpa.alloc(u32, 3 + 2 * n);
++    defer gpa.free(ids);
++    @memset(ids, cfg.image_token_id);
++    ids[0] = 1;
++    ids[1 + n] = 2;
++    ids[2 + 2 * n] = 3;
++    const images = [_]lanes.stream.Image{
++        .{ .pixels = pixels, .gh = side, .gw = side, .at = 1, .tokens = n, .hash = 7 },
++        .{ .pixels = pixels, .gh = side, .gw = side, .at = 2 + n, .tokens = n, .hash = 8 },
++    };
++    try r.setSlotImages(0, &images);
++    var a: std.ArrayList(u32) = .empty;
++    defer a.deinit(gpa);
++    var b: std.ArrayList(u32) = .empty;
++    defer b.deinit(gpa);
++    const saved = try r.rewriteIds(0, ids, &a);
++    const asked = try vision_prep.withVids(gpa, ids, &images, &b);
++    try std.testing.expectEqualSlices(u32, saved, asked);
++    // the text stays, no placeholder is left, and two pictures never share words
++    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, &.{ asked[0], asked[1 + n], asked[2 + 2 * n] });
++    try std.testing.expect(std.mem.indexOfScalar(u32, asked, cfg.image_token_id) == null);
++    try std.testing.expect(asked[1] != asked[2 + n]);
++    try std.testing.expectEqual(ids.ptr, (try vision_prep.withVids(gpa, ids, &.{}, &b)).ptr);
++    try std.testing.expectError(error.BadImageSpan, vision_prep.withVids(gpa, ids[0 .. 2 + n], &images, &b));
++}
+diff --git a/zig/src/server/images.zig b/zig/src/server/images.zig
+index 4694f425..1ccd3f8c 100644
+--- a/zig/src/server/images.zig
++++ b/zig/src/server/images.zig
+@@ -52,6 +52,21 @@ pub const Expanded = struct {
+     images: []const api.Image,
+     cache_key: []const u32, // one compact word per model row; the core also checks exact Image metadata
+     frames: []const ?api.Size = &.{}, // one per image part, in part order: the size its tower input was resized to
++
++    /// Row `at` of the rendered `ids` in the expansion; 0 unless each `token` in them became one image's rows alone.
++    pub fn rowOf(x: Expanded, ids: []const u32, token: u32, at: usize) usize {
++        var row = at;
++        var len = ids.len;
++        var k: usize = 0;
++        for (ids, 0..) |t, i| if (t == token) {
++            if (k == x.images.len) return 0;
++            const more = x.images[k].tokens - 1;
++            if (i < at) row += more;
++            len += more;
++            k += 1;
++        };
++        return if (k == x.images.len and len == x.ids.len) row else 0;
++    }
+ };
+ 
+ /// `bytes` as refusals name it: whole MiB as "{d} MB", otherwise exact "{d} bytes".
+@@ -424,6 +439,8 @@ test "placeholders expand to each image's tokens, the history and cache key with
+     const x = (try expand(v, null, MarkText.text(), &cx, msgs, &ids, 4)).?;
+     try std.testing.expectEqualSlices(u32, &.{ 1, 9, 9, 2, 3, 9, 9, 9, 4 }, x.ids);
+     try std.testing.expectEqual(@as(usize, 5), x.history_len); // the first image is in the history, the second not
++    for ([_]usize{ 0, 1, 2, 3, 4, 5 }, [_]usize{ 0, 1, 3, 4, 5, 8 }) |at, row| try std.testing.expectEqual(row, x.rowOf(&ids, 9, at));
++    try std.testing.expectEqual(@as(usize, 0), x.rowOf(ids[0..4], 9, 3)); // rows this prompt's placeholders do not account for
+     try std.testing.expectEqual(@as(u32, 1), x.images[0].at);
+     try std.testing.expectEqual(@as(u32, 5), x.images[1].at);
+     try std.testing.expectEqualDeep(@as(?[2]u32, .{ 16, 16 }), x.images[0].content_size);
+diff --git a/zig/src/server/prompt.zig b/zig/src/server/prompt.zig
+index 5fbf60d5..1f9537b0 100644
+--- a/zig/src/server/prompt.zig
++++ b/zig/src/server/prompt.zig
+@@ -302,12 +302,12 @@ fn prepareFull(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
+     if (history.len > 0 and history.len < prompt.len and std.mem.eql(u32, prompt[0..history.len], history)) history_len = history.len;
+     if (history_len == 0 and prompt.len > 1 and std.mem.eql(u32, history, prompt)) history_len = prompt.len - 1; // a template with no generation suffix
+     if (history_len > 0) history_len = continuedLen(srv, cx, input.messages, prompt_tools, thinking, effort, history, history_len);
+-    // --vision: placeholders expanded to image tokens before the window, chunks and cache see it; no rewind kept
+-    if (try images.expandWithLimits(srv.info.vision, if (srv.config.vision_urls) images.Fetch.network(srv.io) else null, srv.text, cx, input.messages, prompt, history_len, srv.imageLimitsFor(input.image_bytes, input.image_picture), srv.imageCache())) |x| return .{ .ids = x.ids, .history_len = x.history_len, .images = x.images, .cache_key = x.cache_key, .frames = x.frames };
+-    // audio input: the rendered prompt with each clip's rows (audio.zig)
+-    if (try audio.expand(srv.info.audio, cx, input.messages, prompt, history_len)) |x| return .{ .ids = x.ids, .history_len = x.history_len, .audios = x.audios, .cache_key = x.cache_key };
+     const count = if (input.messages == .array) input.messages.array.len else 0;
+     const rewind_len = if (srv.info.prompt_cache) rewindLen(srv, cx, input.messages, count, prompt_tools, prompt, thinking, effort) else 0; // one more render
++    // --vision: placeholders expanded to image tokens before the window, chunks and cache see it
++    if (try images.expandWithLimits(srv.info.vision, if (srv.config.vision_urls) images.Fetch.network(srv.io) else null, srv.text, cx, input.messages, prompt, history_len, srv.imageLimitsFor(input.image_bytes, input.image_picture), srv.imageCache())) |x| return .{ .ids = x.ids, .history_len = x.history_len, .rewind_len = if (srv.info.vision.?.rewind) x.rowOf(prompt, srv.info.vision.?.image_token, rewind_len) else 0, .images = x.images, .cache_key = x.cache_key, .frames = x.frames };
++    // audio input: the rendered prompt with each clip's rows (audio.zig)
++    if (try audio.expand(srv.info.audio, cx, input.messages, prompt, history_len)) |x| return .{ .ids = x.ids, .history_len = x.history_len, .audios = x.audios, .cache_key = x.cache_key };
+     return .{ .ids = prompt, .history_len = history_len, .rewind_len = rewind_len, .user_end = userEnd(input.messages, history_len), .message_starts = message_starts };
+ }
+ 

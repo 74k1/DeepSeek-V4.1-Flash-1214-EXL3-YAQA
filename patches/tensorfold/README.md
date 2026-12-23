@@ -1,6 +1,6 @@
 # TensorFold Patch Series (`ashhart/TensorFold @ 0d6f7697`)
 
-This directory contains the complete, self-contained 15-patch series (Apache-2.0;
+This directory contains the complete, self-contained 17-patch series (Apache-2.0;
 see [`../../LICENSE`](../../LICENSE) and [`../../NOTICE`](../../NOTICE)) applied
 directly to vanilla [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold)
 at commit `0d6f769775afd2e66896eb1081b59c7a1318155c`.
@@ -24,6 +24,8 @@ at commit `0d6f769775afd2e66896eb1081b59c7a1318155c`.
 | 13 | `13-dsml-tools-caching-engram-and-streaming.patch` | Concurrent `shared_reprobe` fix (`#163`), Engram resume & 30s bounded `io_uring` `flushSq()` deadline, SSE pacer & `deliverReady`-before-finals flush, `prediction` capability export, idle LRU recency fix, `tool_choice: "none"` KV prefix cache preservation, and DSML malformed/unspaced/nested/cut-opener parser hardening. Ported from **[MiaAI-Lab (`v1.4.3–v1.5.1`)](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)**, `pico-dgx-ds4`, and `@lxman`. |
 | 14 | `14-v147-fadv-dontneed-and-json-copy-linenum.patch` | Upstream **[TensorFold `v1.4.7`](https://github.com/ashhart/TensorFold/releases/tag/v1.4.7)** backports: Linux `POSIX_FADV_DONTNEED` shard page-cache eviction (`a666566b`) and JSON shadow copy-drafter numbered-line prefix stripping (`d974d36f`, `@npushkarev`). |
 | 15 | `15-session-rewind-snapshot.patch` | Opt-in second prompt snapshot before the text of the last user message (`TF_DSV41_SESSION_REWIND=1`, default `0`): a client that replaces its last user message on every turn (Autolith's `Temporary context`) resumes from the history before it, not from token 0. |
+| 16 | `16-session-image-lookup.patch` | A chat that holds an image resumes its saved states: the round planner looks a prompt up by the image ids the session store keeps, not by placeholders. Also gives requests with images the `rewind_len` that patch 15 uses. |
+| 17 | `17-graph-capture-retry-and-session-restore.patch` | A failed CUDA graph capture keeps the held graphs and tries again later, a prompt window joins the L2 prefetches it forked (error 905), and a failed session restore removes only the entry that failed. Ported from **[MiaAI-Lab (`v1.6.1`: 0119, 0134, 0135)](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)** (`@lxman`, `@hackenschere`). |
 
 ## How Concurrent Stock + `-Ablit` Works (`02-concurrent-variants.patch`)
 
@@ -55,7 +57,7 @@ git clone https://github.com/ashhart/TensorFold.git tensorfold-src
 cd tensorfold-src
 git checkout 0d6f769775afd2e66896eb1081b59c7a1318155c
 
-# 2. Apply the 15-patch series in order
+# 2. Apply the 17-patch series in order
 for p in /path/to/repo/patches/tensorfold/[0-9][0-9]-*.patch; do
   patch -p1 --batch --forward < "$p"
 done
@@ -111,5 +113,5 @@ Installed artifacts under `./out/`:
 From the repository root on a DGX Spark (ARM64):
 
 ```sh
-docker build -f serve/Dockerfile -t deepseek-1214-tensorfold:0d6f7697-p15 .
+docker build -f serve/Dockerfile -t deepseek-1214-tensorfold:0d6f7697-p17 .
 ```

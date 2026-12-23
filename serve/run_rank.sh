@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Launch DeepSeek-V4.1-Flash-1214 (Smart-YAQA EXL3) via Docker on 2x DGX Sparks.
 #
-# Uses the unified vanilla ashhart/TensorFold @ 0d6f7697 + 15-patch engine
+# Uses the unified vanilla ashhart/TensorFold @ 0d6f7697 + 17-patch engine
 # (serve/env.spark.example), including native CUDA vision (patch 09),
 # concurrent streaming smoothness, RoCE TD+inline, short-idx skip, DSML & v1.4.7
 # backports (patches 10-14), and zero-rebuild memory reclaim defaults. Supports

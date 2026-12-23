@@ -2,7 +2,7 @@
 
 Document:    DSQ-1214-SPEC
 Target:      deepseek-ai/DeepSeek-V4.1-Flash-1214
-Runtime:     ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c + patches/tensorfold/01..15
+Runtime:     ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c + patches/tensorfold/01..17
 Hardware:    2x NVIDIA DGX Spark (GB10, sm_121, 128 GiB unified RAM each, CX-7 RoCEv2)
 
 ------------------------------------------------------------------------
@@ -185,7 +185,7 @@ device pointers without flushing KV or reloading weights from disk.
 
 One engine and one serving profile (`serve/env.spark.example`) target
 vanilla `ashhart/TensorFold @ 0d6f769775afd2e66896eb1081b59c7a1318155c`
-with our 15 self-contained patches in `patches/tensorfold/` (Apache-2.0;
+with our 17 self-contained patches in `patches/tensorfold/` (Apache-2.0;
 see `LICENSE` and `NOTICE`):
 
   - 01: 4 KiB O_DIRECT Engram alignment + Knuth Alg-R zero-tombstone LRU.
@@ -238,6 +238,12 @@ see `LICENSE` and `NOTICE`):
   - 15: Opt-in second prompt snapshot before the text of the last user
         message (`TF_DSV41_SESSION_REWIND=1`, default `0`), for clients that
         replace that message on every turn.
+  - 16: Session lookup by the image ids the store keeps, so a chat that holds
+        an image resumes its saved states; `rewind_len` for requests with
+        images.
+  - 17: CUDA graph capture retry, L2 prefetch joins after a prompt window, and
+        damaged session entry removal, ported from MiaAI-Lab v1.6.1 (0119,
+        0134, 0135).
 
 Frozen runtime settings:
   - `TF_DSV41_KV_SPLIT=0`, `TF_DSV41_POOL_TOKENS=4194304` (4096-aligned,
